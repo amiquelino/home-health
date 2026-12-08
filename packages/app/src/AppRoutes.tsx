@@ -14,6 +14,8 @@ import { ProjectDetailsPage } from './admin/ProjectDetailsPage';
 import { ProjectPage } from './admin/ProjectPage';
 import { RateLimitsPage } from './admin/RateLimitsPage';
 import { SecretsPage } from './admin/SecretsPage';
+import { SecurityHealthCheckPage } from './admin/SecurityHealthCheckPage';
+import { SettingsPage } from './admin/SettingsPage';
 import { SitesPage } from './admin/SitesPage';
 import { SuperAdminAsyncDashboardPage } from './admin/SuperAdminAsyncJobPage';
 import { SuperAdminPage } from './admin/SuperAdminPage';
@@ -48,6 +50,7 @@ import { FormCreatePage } from './resource/FormCreatePage';
 import { HistoryPage } from './resource/HistoryPage';
 import { JsonCreatePage } from './resource/JsonCreatePage';
 import { JsonPage } from './resource/JsonPage';
+import { MembershipPage } from './resource/MembershipPage';
 import { PreviewPage } from './resource/PreviewPage';
 import { ProfilesPage } from './resource/ProfilesPage';
 import { QuestionnaireBotsPage } from './resource/QuestionnaireBotsPage';
@@ -59,6 +62,7 @@ import { ResourceVersionPage } from './resource/ResourceVersionPage';
 import { SubscriptionsPage } from './resource/SubscriptionsPage';
 import { TimelinePage } from './resource/TimelinePage';
 import { ToolsPage } from './resource/ToolsPage';
+import { UpdateEmailPage } from './resource/UpdateEmailPage';
 import { SecurityPage } from './SecurityPage';
 import { SetPasswordPage } from './SetPasswordPage';
 import { SignInPage } from './SignInPage';
@@ -102,8 +106,10 @@ export function AppRoutes(): JSX.Element {
           <Route path="users" element={<UsersPage />} />
           <Route path="project" element={<ProjectDetailsPage />} />
           <Route path="secrets" element={<SecretsPage />} />
+          <Route path="settings" element={<SettingsPage />} />
           <Route path="sites" element={<SitesPage />} />
           <Route path="rate-limits" element={<RateLimitsPage />} />
+          <Route path="security" element={<SecurityHealthCheckPage />} />
         </Route>
         <Route path="/lab/assays" element={<AssaysPage />} />
         <Route path="/lab/panels" element={<PanelsPage />} />
@@ -137,6 +143,7 @@ export function AppRoutes(): JSX.Element {
             <Route path=":versionId" element={<ResourceVersionPage />} />
           </Route>
           <Route path="json" element={<JsonPage />} />
+          <Route path="membership" element={<MembershipPage />} />
           <Route path="preview" element={<PreviewPage />} />
           <Route path="responses" element={<QuestionnaireResponsePage />} />
           <Route path="report" element={<ReportPage />} />
@@ -144,6 +151,7 @@ export function AppRoutes(): JSX.Element {
           <Route path="subscriptions" element={<SubscriptionsPage />} />
           <Route path="timeline" element={<TimelinePage />} />
           <Route path="tools" element={<ToolsPage />} />
+          <Route path="email" element={<UpdateEmailPage />} />
           <Route path="payload" element={<CommunicationPayloadPage />} />
           <Route path="profiles" element={<ProfilesPage />} />
           <Route path="accounts" element={<AccountsPage />} />

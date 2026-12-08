@@ -14,8 +14,10 @@ const tabs: TabDefinition[] = [
   { label: 'Clients', value: 'clients' },
   { label: 'Bots', value: 'bots' },
   { label: 'Secrets', value: 'secrets' },
+  { label: 'Settings', value: 'settings' },
   { label: 'Sites', value: 'sites' },
   { label: 'Rate Limits', value: 'rate-limits' },
+  { label: 'Security Health Check (Alpha)', value: 'security' },
 ];
 
 export function ProjectPage(): JSX.Element {

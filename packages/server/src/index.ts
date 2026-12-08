@@ -4,6 +4,7 @@ import express from 'express';
 import gracefulShutdown from 'http-graceful-shutdown';
 import { initApp, shutdownApp } from './app';
 import { loadConfig } from './config/loader';
+import { prepareDatabasePoolsForShutdown } from './database';
 import { exitAfterStdoutDrain, globalLogger } from './logger';
 import { getServerVersion } from './util/version';
 
@@ -29,6 +30,13 @@ export async function main(configName: string): Promise<void> {
       return;
     }
 
+    if (err.message && typeof err.message === 'string' && err.message.includes('assert(!this.paused)')) {
+      // Workaround for undici 7.x bug: the HTTP/1.1 parser asserts when the peer closes the socket while the parser
+      // is paused for backpressure. The response body still completes. Fixed in undici 8.x.
+      // We do *not* want to exit the process in this case.
+      return;
+    }
+
     await exitAfterStdoutDrain();
   });
 
@@ -48,6 +56,7 @@ export async function main(configName: string): Promise<void> {
         `Shutdown signal received... allowing graceful shutdown for up to ${config.shutdownTimeoutMilliseconds} milliseconds`,
         { signal }
       );
+      prepareDatabasePoolsForShutdown();
     },
     onShutdown: () => shutdownApp(),
     finally: () => {
