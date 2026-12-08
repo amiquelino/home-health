@@ -1,12 +1,20 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { allOk, arrayify, badRequest, forbidden, getReferenceString } from '@medplum/core';
+import { allOk, arrayify, badRequest, createReference, forbidden, getReferenceString } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import type { OperationDefinitionParameter, ProjectMembership, Reference } from '@medplum/fhirtypes';
+import type {
+  OperationDefinitionParameter,
+  Project,
+  ProjectMembership,
+  Reference,
+  UserConfiguration,
+} from '@medplum/fhirtypes';
 import { getAuthenticatedContext } from '../../context';
 import { getRateLimitRedis } from '../../redis';
-import { getActiveRateLimitKey, getFhirQuotaConfig } from '../fhirquota';
+import { getActiveRateLimitKey, getProjectFhirQuota, getUserFhirQuota } from '../fhirquota';
+import { readMembershipReference } from '../projectmembership';
+import type { SystemRepository } from '../repo';
 import { makeOperationDefinition } from './definitions';
 import { buildOutputParameters, parseInputParameters } from './utils/parameters';
 
@@ -125,11 +133,16 @@ export async function projectRateLimitsHandler(req: FhirRequest): Promise<FhirRe
   }
 
   const consumedValues = results[0][1] as (string | null)[];
-  const { userLimit, projectLimit } = getFhirQuotaConfig(ctx.authState);
+  const userConfigsByRef = await loadMembershipUserConfigurations(ctx.repo.getSystemRepo(), project, memberships);
+  const projectLimit = getProjectFhirQuota(project);
 
   const membershipResults = memberships.map((membership, i) => {
     const consumed = consumedValues[i];
     const pttl = results[i + 1][1] as number;
+    const userConfig = membership.userConfiguration?.reference
+      ? userConfigsByRef.get(membership.userConfiguration.reference)
+      : undefined;
+    const userLimit = getUserFhirQuota(project, userConfig);
     return {
       membershipId: membership.id,
       profile: membership.profile,
@@ -147,6 +160,34 @@ export async function projectRateLimitsHandler(req: FhirRequest): Promise<FhirRe
       membership: membershipResults,
     }),
   ];
+}
+
+async function loadMembershipUserConfigurations(
+  systemRepo: SystemRepository,
+  project: WithId<Project>,
+  memberships: WithId<ProjectMembership>[]
+): Promise<Map<string, UserConfiguration>> {
+  const configByRef = new Map<string, Reference<UserConfiguration>>();
+  for (const membership of memberships) {
+    const ref = membership.userConfiguration;
+    if (ref?.reference) {
+      configByRef.set(ref.reference, ref);
+    }
+  }
+
+  // Read each configuration as login does, so the reported limit matches the enforced one
+  const result = new Map<string, UserConfiguration>();
+  for (const [key, ref] of configByRef) {
+    try {
+      const config = await readMembershipReference(systemRepo, createReference(project), ref, ['UserConfiguration'], {
+        allowLinkedProjects: true,
+      });
+      result.set(key, config);
+    } catch {
+      // Skip references that login would reject
+    }
+  }
+  return result;
 }
 
 function buildQuotaStatus(consumed: string | null, pttl: number, limit: number): Record<string, number> | undefined {

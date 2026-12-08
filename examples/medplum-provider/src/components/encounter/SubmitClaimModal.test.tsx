@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
 import type { WithId } from '@medplum/core';
 import { createReference } from '@medplum/core';
 import type { Condition, Coverage, Patient } from '@medplum/fhirtypes';
 import { DrAliceSmith, HomerSimpson } from '@medplum/mock';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, test, vi } from 'vitest';
+import { render } from '../../test-utils/render';
 import { SubmitClaimModal } from './SubmitClaimModal';
 
 const mockCondition: Condition = {
@@ -48,7 +48,6 @@ const mockSelfPay: WithId<Coverage> = {
 
 const defaultProps = {
   opened: true,
-  submitting: false,
   patient: HomerSimpson as WithId<Patient>,
   coverages: [mockInsurance1, mockSelfPay],
   selectedCoverage: mockInsurance1 as WithId<Coverage> | undefined,
@@ -56,6 +55,7 @@ const defaultProps = {
   practitioner: DrAliceSmith,
   onClose: vi.fn(),
   onSubmitClaim: vi.fn(),
+  ensureSelfPayCoverage: vi.fn(async () => mockSelfPay),
 };
 
 function getCoverageCheckbox(payerName: string): HTMLElement {
@@ -68,11 +68,7 @@ function getCoverageCheckbox(payerName: string): HTMLElement {
 
 function setup(overrides: Partial<React.ComponentProps<typeof SubmitClaimModal>> = {}): void {
   act(() => {
-    render(
-      <MantineProvider>
-        <SubmitClaimModal {...defaultProps} {...overrides} />
-      </MantineProvider>
-    );
+    render(<SubmitClaimModal {...defaultProps} {...overrides} />);
   });
 }
 
@@ -222,20 +218,24 @@ describe('SubmitClaimModal', () => {
       expect(onSubmitClaim).toHaveBeenCalledWith([createReference(mockSelfPay)]);
     });
 
-    test('submits empty array when self-pay selected but no self-pay coverage exists', async () => {
+    test('creates and submits a self-pay coverage when none exists', async () => {
       const onSubmitClaim = vi.fn();
+      const createdSelfPay: WithId<Coverage> = { ...mockSelfPay, id: 'created-self-pay' };
+      const ensureSelfPayCoverage = vi.fn(async () => createdSelfPay);
       const user = userEvent.setup();
 
       setup({
         coverages: [mockInsurance1],
         selectedCoverage: mockInsurance1,
         onSubmitClaim,
+        ensureSelfPayCoverage,
       });
 
       await user.click(screen.getByRole('button', { name: 'Self-pay' }));
       await user.click(screen.getByRole('button', { name: /Submit to Candid/i }));
 
-      expect(onSubmitClaim).toHaveBeenCalledWith([]);
+      expect(ensureSelfPayCoverage).toHaveBeenCalled();
+      expect(onSubmitClaim).toHaveBeenCalledWith([createReference(createdSelfPay)]);
     });
 
     test('self-pay submit button is always enabled', async () => {

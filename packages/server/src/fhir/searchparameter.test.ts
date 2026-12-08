@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { globalSchema, indexSearchParameterBundle, indexStructureDefinitionBundle } from '@medplum/core';
+import {
+  getSearchParameter,
+  globalSchema,
+  indexSearchParameterBundle,
+  indexStructureDefinitionBundle,
+} from '@medplum/core';
 import { readJson, SEARCH_PARAMETER_BUNDLE_FILES } from '@medplum/definitions';
 import type { Bundle, BundleEntry, ResourceType, SearchParameter } from '@medplum/fhirtypes';
 import { AddressTable } from './lookups/address';
@@ -190,6 +195,13 @@ describe('SearchParameterImplementation', () => {
     expect(impl.columnName).toStrictEqual('patient');
   });
 
+  test('_compartment maps to the compartments column', () => {
+    const searchParam = getSearchParameter('Patient', '_compartment') as SearchParameter;
+    const impl = getSearchParameterImplementation('Patient', searchParam);
+    assertColumnImplementation(impl);
+    expect(impl.columnName).toStrictEqual('compartments');
+  });
+
   test('ActivityDefinition-composed-of', () => {
     // expression: 'Account.subject.where(resolve() is Patient)',
     const searchParam = indexedSearchParams.find((e) => e.id === 'ActivityDefinition-composed-of') as SearchParameter;
@@ -255,6 +267,14 @@ describe('SearchParameterImplementation', () => {
     const searchParam = indexedSearchParams.find((e) => e.id === 'clinical-code') as SearchParameter;
     const impl = getSearchParameterImplementation('Observation', searchParam);
     expectTokenColumnImplementation(impl);
+  });
+
+  test('Task-subject preserves single target legacy behavior', () => {
+    const searchParam = indexedSearchParams.find((e) => e.id === 'Task-subject') as SearchParameter;
+    const impl = getSearchParameterImplementation('Task', searchParam);
+    assertColumnImplementation(impl);
+    expect(impl.columnName).toStrictEqual('subject');
+    expect(impl.singleTargetType).toBeUndefined();
   });
 
   test.each([

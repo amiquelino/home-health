@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { BullMQInstrumentation } from '@appsignal/opentelemetry-instrumentation-bullmq';
 import { MEDPLUM_VERSION } from '@medplum/core';
 import type { Span } from '@opentelemetry/api';
 import { diag, DiagConsoleLogger, DiagLogLevel, SpanStatusCode } from '@opentelemetry/api';
+import { CompositePropagator, W3CTraceContextPropagator } from '@opentelemetry/core';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { DataloaderInstrumentation } from '@opentelemetry/instrumentation-dataloader';
@@ -14,6 +14,7 @@ import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
 import type { PgResponseHookInformation } from '@opentelemetry/instrumentation-pg';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { RuntimeNodeInstrumentation } from '@opentelemetry/instrumentation-runtime-node';
+import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
 import { defaultResource, resourceFromAttributes } from '@opentelemetry/resources';
 import type { MetricReader } from '@opentelemetry/sdk-metrics';
 import {
@@ -23,7 +24,6 @@ import {
   PeriodicExportingMetricReader,
 } from '@opentelemetry/sdk-metrics';
 import { NodeSDK } from '@opentelemetry/sdk-node';
-import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
 import type { ClientRequest, IncomingMessage, ServerResponse } from 'node:http';
 
@@ -62,7 +62,11 @@ export function initOpenTelemetry(): void {
     metricReader = new PeriodicExportingMetricReader({ exporter });
   }
 
-  let traceExporter: SpanExporter | undefined = undefined;
+  const propagator = new CompositePropagator({
+    propagators: [new AWSXRayPropagator(), new W3CTraceContextPropagator()],
+  });
+
+  let traceExporter: OTLPTraceExporter | undefined = undefined;
   if (OTLP_TRACES_ENDPOINT) {
     traceExporter = new OTLPTraceExporter({ url: OTLP_TRACES_ENDPOINT });
   }
@@ -71,13 +75,11 @@ export function initOpenTelemetry(): void {
     new RuntimeNodeInstrumentation(),
     new HttpInstrumentation({
       applyCustomAttributesOnSpan: httpResponseHook,
+      ignoreIncomingRequestHook: (req) => req.url === '/healthcheck',
+      requireParentforOutgoingSpans: true,
     }),
 
-    new PgInstrumentation({
-      enhancedDatabaseReporting: true,
-      requireParentSpan: true,
-      responseHook: pgResponseHook,
-    }),
+    new PgInstrumentation({ requireParentSpan: true, responseHook: pgResponseHook }),
     new IORedisInstrumentation(),
 
     new ExpressInstrumentation({
@@ -100,9 +102,6 @@ export function initOpenTelemetry(): void {
       ignoreTrivialResolveSpans: true, // Don't record simple object property lookups
     }),
     new DataloaderInstrumentation(),
-    new BullMQInstrumentation({
-      requireParentSpanForPublish: true,
-    }),
   ];
 
   sdk = new NodeSDK({
@@ -110,6 +109,7 @@ export function initOpenTelemetry(): void {
     instrumentations,
     metricReaders: metricReader ? [metricReader] : undefined,
     traceExporter,
+    textMapPropagator: propagator,
     views: [
       {
         instrumentType: InstrumentType.HISTOGRAM,

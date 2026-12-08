@@ -2,25 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import { allOk, badRequest, OperationOutcomeError } from '@medplum/core';
-import type { Reference, User } from '@medplum/fhirtypes';
+import type { User } from '@medplum/fhirtypes';
 import bcrypt from 'bcrypt';
 import type { Request, Response } from 'express';
-import { body } from 'express-validator';
 import { getAuthenticatedContext } from '../context';
 import { sendOutcome } from '../fhir/outcomes';
 import type { SystemRepository } from '../fhir/repo';
-import { makeValidationMiddleware } from '../util/validator';
+import { makeValidationMiddleware, passwordField, stringField } from '../util/validator';
 import { setPassword } from './setpassword';
+import { readUserForAccountManagement } from './utils';
 
 export const changePasswordValidator = makeValidationMiddleware([
-  body('oldPassword').notEmpty().withMessage('Missing oldPassword'),
-  body('newPassword').isLength({ min: 8 }).withMessage('Invalid password, must be at least 8 characters'),
+  stringField('oldPassword', 'Missing oldPassword').notEmpty(),
+  passwordField('newPassword'),
 ]);
 
 export async function changePasswordHandler(req: Request, res: Response): Promise<void> {
   const ctx = getAuthenticatedContext();
 
-  const user = await ctx.systemRepo.readReference<User>(ctx.membership.user as Reference<User>);
+  const user = await readUserForAccountManagement(ctx);
 
   await changePassword(ctx.systemRepo, {
     user,
@@ -48,5 +48,5 @@ async function changePassword(systemRepo: SystemRepository, request: ChangePassw
     throw new OperationOutcomeError(badRequest('Incorrect password', 'oldPassword'));
   }
 
-  await setPassword(systemRepo, request.user, request.newPassword);
+  await setPassword(systemRepo, request.user, request.newPassword, { ifMatch: request.user.meta?.versionId });
 }

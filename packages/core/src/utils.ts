@@ -5,10 +5,16 @@ import type {
   Bundle,
   CodeableConcept,
   Coding,
+  Coverage,
   Device,
   Extension,
   ExtensionValue,
   Identifier,
+  Medication,
+  MedicationAdministration,
+  MedicationDispense,
+  MedicationRequest,
+  MedicationStatement,
   Meta,
   ObservationDefinition,
   ObservationDefinitionQualifiedInterval,
@@ -23,8 +29,9 @@ import type {
   Resource,
 } from '@medplum/fhirtypes';
 import { arrayify } from './array';
+import { HL7_V2_0203 } from './constants';
 import { getTypedPropertyValue } from './fhirpath/utils';
-import { formatCodeableConcept, formatHumanName } from './format';
+import { formatCodeableConcept, formatDateTime, formatHumanName } from './format';
 import { OperationOutcomeError, validationError } from './outcomes';
 import { isReference, isResource } from './types';
 
@@ -49,11 +56,7 @@ export interface SleepOptions {
  * See: https://github.com/microsoft/TypeScript/issues/32951
  */
 export type QueryTypes =
-  | URLSearchParams
-  | string[][]
-  | Record<string, string | number | boolean | undefined>
-  | string
-  | undefined;
+  URLSearchParams | string[][] | Record<string, string | number | boolean | undefined> | string | undefined;
 
 export type ProfileResource = Patient | Practitioner | RelatedPerson;
 
@@ -98,11 +101,13 @@ export function getReferenceString(input: Reference | Resource): string | undefi
 export function getReferenceString(
   input: Reference | Resource | (Reference & { reference: string }) | WithId<Resource>
 ): string | undefined {
-  if (isReference(input)) {
-    return input.reference;
-  }
+  // Check for a resource first: some resources (e.g. DetectedIssue) have their own
+  // top-level `reference` element, which would otherwise be mistaken for a Reference.
   if (isResourceWithId(input)) {
     return `${(input as Resource).resourceType}/${input.id}`;
+  }
+  if (isReference(input)) {
+    return input.reference;
   }
   return undefined;
 }
@@ -132,9 +137,27 @@ export function parseReference<T extends Resource>(reference: Reference<T> | und
   if (reference?.reference === undefined) {
     throw new OperationOutcomeError(validationError('Reference missing reference property.'));
   }
+  const parsed = tryParseReference(reference);
+  if (!parsed) {
+    throw new OperationOutcomeError(validationError('Unable to parse reference string.'));
+  }
+  return parsed;
+}
+
+/**
+ * Parses a reference and returns a tuple of [ResourceType, ID], or undefined if the reference cannot be parsed.
+ * @param reference - A reference to a FHIR resource.
+ * @returns A tuple containing the `ResourceType` and the ID of the resource, or undefined if the reference cannot be parsed.
+ */
+export function tryParseReference<T extends Resource>(
+  reference: Reference<T> | undefined
+): [T['resourceType'], string] | undefined {
+  if (reference?.reference === undefined) {
+    return undefined;
+  }
   const [type, id] = reference.reference.split('/') as [T['resourceType'] | '', string];
   if (type === '' || id === '' || id === undefined) {
-    throw new OperationOutcomeError(validationError('Unable to parse reference string.'));
+    return undefined;
   }
   return [type, id];
 }
@@ -177,12 +200,18 @@ export function isProfileResource(resource: Resource): resource is ProfileResour
  * @param resource - The input resource.
  * @returns Human friendly display string.
  */
-export function getDisplayString(resource: Resource): string {
+export function getDisplayString(resource: Resource | undefined): string {
+  if (!resource) {
+    return '';
+  }
   if (isProfileResource(resource)) {
     const profileName = getProfileResourceDisplayString(resource);
     if (profileName) {
       return profileName;
     }
+  }
+  if (resource.resourceType === 'Appointment' && resource.serviceType?.[0]) {
+    return formatCodeableConcept(resource.serviceType[0]);
   }
   if (resource.resourceType === 'Device') {
     const deviceName = getDeviceDisplayString(resource);
@@ -190,13 +219,44 @@ export function getDisplayString(resource: Resource): string {
       return deviceName;
     }
   }
-  if (resource.resourceType === 'MedicationRequest' && resource.medicationCodeableConcept) {
-    return formatCodeableConcept(resource.medicationCodeableConcept);
+  if (resource.resourceType === 'DocumentReference') {
+    if (typeof resource.description === 'string' && resource.description) {
+      return resource.description;
+    }
+    if (resource.type) {
+      return formatCodeableConcept(resource.type);
+    }
   }
-  if (resource.resourceType === 'Subscription' && resource.criteria) {
+  if (resource.resourceType === 'Coverage') {
+    const coverageName = getCoverageDisplayString(resource);
+    if (coverageName) {
+      return coverageName;
+    }
+  }
+  if (resource.resourceType === 'Immunization') {
+    const vaccineName = formatCodeableConcept(resource.vaccineCode);
+    if (vaccineName) {
+      return vaccineName;
+    }
+  }
+  if (
+    resource.resourceType === 'MedicationAdministration' ||
+    resource.resourceType === 'MedicationDispense' ||
+    resource.resourceType === 'MedicationRequest' ||
+    resource.resourceType === 'MedicationStatement'
+  ) {
+    const medicationName = getMedicationDisplayString(resource);
+    if (medicationName) {
+      return medicationName;
+    }
+  }
+  if (resource.resourceType === 'Slot' && (resource.start || resource.end)) {
+    return `${formatDateTime(resource.start)} - ${formatDateTime(resource.end)}`;
+  }
+  if (resource.resourceType === 'Subscription' && typeof resource.criteria === 'string' && resource.criteria) {
     return resource.criteria;
   }
-  if (resource.resourceType === 'User' && resource.email) {
+  if (resource.resourceType === 'User' && typeof resource.email === 'string' && resource.email) {
     return resource.email;
   }
   if ('name' in resource && resource.name && typeof resource.name === 'string') {
@@ -237,8 +297,53 @@ function getProfileResourceDisplayString(resource: ProfileResource): string | un
  */
 function getDeviceDisplayString(device: Device): string | undefined {
   const names = device.deviceName;
-  if (names && names.length > 0) {
+  if (Array.isArray(names) && typeof names[0]?.name === 'string') {
     return names[0].name;
+  }
+  return undefined;
+}
+
+/**
+ * Returns a display string for a coverage: the payor organization's display name, or else the coverage type.
+ * Self-pay payors (Patient or RelatedPerson) are skipped, so a coverage doesn't display as a person's name.
+ * @param coverage - The coverage resource.
+ * @returns The display string if one is found.
+ */
+function getCoverageDisplayString(coverage: Coverage): string | undefined {
+  const payors = Array.isArray(coverage.payor) ? coverage.payor : [];
+  const payor = payors.find(
+    (p) =>
+      typeof p?.display === 'string' &&
+      p.display &&
+      p.type !== 'Patient' &&
+      p.type !== 'RelatedPerson' &&
+      !/(^|\/)(Patient|RelatedPerson)\//.test(typeof p.reference === 'string' ? p.reference : '')
+  );
+  return payor?.display || formatCodeableConcept(coverage.type) || undefined;
+}
+
+/**
+ * Returns a display string for the medication in a medication resource: the medication code, the reference
+ * display, or the code of a contained Medication.
+ * @param resource - The medication administration, dispense, request, or statement.
+ * @returns The display string if one is found.
+ */
+function getMedicationDisplayString(
+  resource: MedicationAdministration | MedicationDispense | MedicationRequest | MedicationStatement
+): string | undefined {
+  if (resource.medicationCodeableConcept) {
+    return formatCodeableConcept(resource.medicationCodeableConcept) || undefined;
+  }
+  const reference = resource.medicationReference;
+  if (typeof reference?.display === 'string' && reference.display) {
+    return reference.display;
+  }
+  const referenceString = reference?.reference;
+  if (typeof referenceString === 'string' && referenceString.startsWith('#')) {
+    const id = referenceString.slice(1);
+    const contained = Array.isArray(resource.contained) ? resource.contained : [];
+    const medication = contained.find((r): r is Medication => r?.resourceType === 'Medication' && r.id === id);
+    return formatCodeableConcept(medication?.code) || undefined;
   }
   return undefined;
 }
@@ -432,6 +537,37 @@ export function getIdentifier(resource: Resource, system: string): string | unde
   return undefined;
 }
 
+/** The HL7 v2 Table 0203 coding for a medical record number. */
+export const MRN_IDENTIFIER_TYPE: Coding = { system: HL7_V2_0203, code: 'MR' };
+
+/**
+ * Returns the resource identifier for the given identifier type.
+ *
+ * Whereas {@link getIdentifier} matches on `Identifier.system`, i.e. who assigned the identifier,
+ * this matches on `Identifier.type`, i.e. what kind of identifier it is. For example,
+ * {@link MRN_IDENTIFIER_TYPE} finds the medical record number no matter which organization issued it.
+ *
+ * Both the system and the code of the type coding must match. Matching on code alone would be
+ * ambiguous, because the same code means different things in different code systems.
+ *
+ * If multiple identifiers exist with the same type, the first one is returned.
+ *
+ * If the type is not found, then returns undefined.
+ * @param resource - The resource to check.
+ * @param type - The identifier type coding, such as {@link MRN_IDENTIFIER_TYPE}.
+ * @returns The identifier value if found; otherwise undefined.
+ */
+export function getIdentifierByType(resource: Resource, type: Coding): string | undefined {
+  const identifiers = (resource as any).identifier;
+  if (!identifiers || !isCoding(type) || !type.system) {
+    return undefined;
+  }
+  const array = Array.isArray(identifiers) ? identifiers : [identifiers];
+  return array.find((identifier: Identifier) =>
+    identifier.type?.coding?.some((coding) => coding.system === type.system && coding.code === type.code)
+  )?.value;
+}
+
 export interface SetIdentifierOptions {
   /** IdentifierUse code. See {@link https://build.fhir.org/valueset-identifier-use.html} */
   use?: Identifier['use'];
@@ -514,6 +650,35 @@ export function getExtension(resource: any, ...urls: string[]): Extension | unde
   }
 
   return curr;
+}
+
+/**
+ * Anything that can carry FHIR extensions: resources such as `Patient`, data types such as
+ * `CodeableConcept`, and extensions themselves. Structural, so any of those is accepted, while a
+ * type that cannot hold extensions, `Binary` being the notable example, is rejected.
+ */
+export interface Extensible {
+  extension?: Extension[];
+}
+
+/**
+ * Returns every extension reachable by the given extension URLs.
+ *
+ * Like `getExtension`, but does not stop at the first match: extensions that repeat under one URL are
+ * all returned, at every level. Use it for extensions defined with a cardinality above one, where
+ * `getExtension` would silently read only the first.
+ * @param extensible - The base resource, data type, or extension. Anything that may hold an `extension` array.
+ * @param urlOrUrls - One extension URL, or an array of them where each entry represents descending a level in a nested extension.
+ * @returns Every matching extension, in document order. Empty if none match or no URL is given.
+ */
+export function getExtensions(extensible: Extensible | undefined, urlOrUrls: string | string[]): Extension[] {
+  const [url, ...rest] = arrayify(urlOrUrls);
+  if (!url) {
+    return [];
+  }
+
+  const matches = extensible?.extension?.filter((e) => e.url === url) ?? [];
+  return rest.length > 0 ? matches.flatMap((match) => getExtensions(match, rest)) : matches;
 }
 
 /**
@@ -999,7 +1164,7 @@ export function arrayBufferToBase64(arrayBuffer: ArrayBufferLike | ArrayBufferVi
   for (let i = 0; i < bytes.length; i++) {
     result[i] = String.fromCodePoint(bytes[i]);
   }
-  return window.btoa(result.join(''));
+  return globalThis.btoa(result.join(''));
 }
 
 /**
@@ -1536,6 +1701,43 @@ export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: nu
   return result;
 }
 
+export function sumBy<T>(items: Iterable<T>, fn: (value: T) => number): number {
+  let sum = 0;
+  for (const value of items) {
+    sum += fn(value);
+  }
+  return sum;
+}
+
+export function countWhere<T>(items: Iterable<T>, fn: (value: T) => boolean): number {
+  let count = 0;
+  for (const value of items) {
+    if (fn(value)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Counts iterable elements by a key function, returning a sparse map of key to count.
+ * Matches Lodash `countBy` semantics (no zero-fill for missing keys).
+ * @param items - The items to count.
+ * @param keyFn - The function to extract the key from each item.
+ * @returns A map of key to count for keys that appear at least once.
+ */
+export function countBy<T, K extends keyof any>(
+  items: Iterable<T>,
+  keyFn: (value: T) => K
+): Partial<Record<K, number>> {
+  const result: Partial<Record<K, number>> = {};
+  for (const item of items) {
+    const key = keyFn(item);
+    result[key] = (result[key] ?? 0) + 1;
+  }
+  return result;
+}
+
 /**
  * Returns the escaped HTML string of the input string.
  * @param unsafe - The unsafe HTML string to escape.
@@ -1567,6 +1769,26 @@ export function escapeHtml(unsafe: string): string {
  */
 export function isDefined<T>(value: T | undefined | null): value is T {
   return value !== undefined && value !== null;
+}
+
+/**
+ * Checks that a value has type `never`. Useful for ensuring exhaustive
+ * matches.
+ *
+ * @example
+ * ```typescript
+ *   type MyUnion = 'a' | 'b' | 'c'
+ *   function f(arg: MyUnion) {
+ *     if (arg === 'a') { return 1; }
+ *     if (arg === 'b') { return 2; }
+ *     assertNever(arg); // Type error: 'c' is unhandled
+ *   }
+ * ```
+ *
+ * @param value - The value that should never be present
+ */
+export function assertNever(value: never): never {
+  throw new Error(`Unexpected value: ${JSON.stringify(value)}`);
 }
 
 /** Constant empty array. */

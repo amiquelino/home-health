@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
 import type { Communication } from '@medplum/fhirtypes';
 import { HomerSimpson, MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import * as reactRouter from 'react-router';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { render } from '../../test-utils/render';
 import { CommunicationTab } from './CommunicationTab';
 
 vi.mock('@medplum/react-hooks', async () => {
@@ -35,12 +35,10 @@ describe('CommunicationTab', () => {
     return render(
       <MemoryRouter initialEntries={[url]}>
         <MedplumProvider medplum={medplum}>
-          <MantineProvider>
-            <Notifications />
-            <Routes>
-              <Route path="/Patient/:patientId/Communication/:messageId?" element={<CommunicationTab />} />
-            </Routes>
-          </MantineProvider>
+          <Notifications />
+          <Routes>
+            <Route path="/Patient/:patientId/Communication/:messageId?" element={<CommunicationTab />} />
+          </Routes>
         </MedplumProvider>
       </MemoryRouter>
     );
@@ -80,5 +78,23 @@ describe('CommunicationTab', () => {
     await waitFor(() => {
       expect(screen.getByText('In Progress')).toBeInTheDocument();
     });
+  });
+
+  // Regression test for https://github.com/medplum/medplum/pull/10191
+  test('Does not duplicate patient search param when already present in URL', async () => {
+    const navigateMock = vi.fn();
+    useNavigateSpy.mockReturnValue(navigateMock);
+
+    setup(`/Patient/${HomerSimpson.id}/Communication?patient=Patient%2F${HomerSimpson.id}`);
+
+    await waitFor(() => {
+      expect(navigateMock).toHaveBeenCalled();
+    });
+
+    for (const [redirectUrl] of navigateMock.mock.calls) {
+      const redirectQuery = redirectUrl.split('?')[1] ?? '';
+      const patientParams = new URLSearchParams(redirectQuery).getAll('patient');
+      expect(patientParams).toEqual([`Patient/${HomerSimpson.id}`]);
+    }
   });
 });

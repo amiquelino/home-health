@@ -22,7 +22,7 @@ import { asyncBatchHandler } from './async-batch';
 import { authRouter } from './auth/routes';
 import { cdsRouter } from './cds/routes';
 import { getConfig } from './config/loader';
-import type { MedplumServerConfig } from './config/types';
+import type { ServerConfig } from './config/utils';
 import {
   attachRequestContext,
   AuthenticatedRequestContext,
@@ -34,6 +34,8 @@ import { closeDatabase, initDatabase } from './database';
 import { dicomRouter } from './dicom/routes';
 import { emailRouter } from './email/routes';
 import { binaryRouter } from './fhir/binary';
+import { smartHealthLinkRouter } from './fhir/operations/smarthealthlinks';
+import { closeAgentCallbackSubscriber } from './fhir/operations/utils/agentcallback';
 import { sendOutcome } from './fhir/outcomes';
 import { fhirRouter } from './fhir/routes';
 import { loadStructureDefinitions } from './fhir/structure';
@@ -44,7 +46,7 @@ import { hl7BodyParser } from './hl7/parser';
 import { keyValueRouter } from './keyvalue/routes';
 import { drainStdout, getLogger, globalLogger } from './logger';
 import { mcpRouter } from './mcp/routes';
-import { maybeAutoRunPendingPostDeployMigration } from './migrations/migration-utils';
+import { maybeAutoRunPendingPostDeployMigrationOnAllShards } from './migrations/migration-utils';
 import { initKeys } from './oauth/keys';
 import { authenticateRequest } from './oauth/middleware';
 import { oauthRouter } from './oauth/routes';
@@ -59,12 +61,20 @@ import { initBinaryStorage } from './storage/loader';
 import { storageRouter } from './storage/routes';
 import { webhookRouter } from './webhook/routes';
 import { wellKnownRouter } from './wellknown';
-import { closeWorkers, initWorkers } from './workers';
+import { closeWorkers, initWorkers, runWorkers } from './workers';
 import { closeWebSockets, initWebSockets } from './ws/routes';
 
 let server: http.Server | undefined = undefined;
 
 export const JSON_TYPE = [ContentType.JSON, 'application/*+json'];
+
+// Routes that can invoke a Bot, under each mount point.
+// FHIR operation paths cover both Bot $execute and Bot-backed custom operations.
+const BOT_EXECUTION_PATHS = ['', '/api', '/projects/:projectId', '/api/projects/:projectId'].flatMap((prefix) => [
+  prefix + '/webhook/:id',
+  prefix + '/fhir/R4{/*splat}/$:operation',
+  prefix + '/fhir/R4{/*splat}/%24:operation',
+]);
 
 /**
  * Sets standard headers for all requests.
@@ -171,11 +181,16 @@ function errorHandler(err: any, req: Request, res: Response, next: NextFunction)
     sendOutcome(res, badRequest(err.message));
     return;
   }
+  if (err.expose && err.status === 400) {
+    // http-errors marks client errors as safe to expose, e.g. body-parser decompression failures
+    sendOutcome(res, badRequest(err.message));
+    return;
+  }
   getLogger().error('Unhandled error', err);
   res.status(500).json({ msg: 'Internal Server Error' });
 }
 
-export async function initApp(app: Express, config: MedplumServerConfig): Promise<http.Server> {
+export async function initApp(app: Express, config: ServerConfig): Promise<http.Server> {
   if (process.env.NODE_ENV !== 'test') {
     await warnIfNewerVersionAvailable('server', { base: config.baseUrl });
   }
@@ -205,10 +220,43 @@ export async function initApp(app: Express, config: MedplumServerConfig): Promis
   app.use(attachRequestContext);
 
   app.use(rateLimitHandler(config));
-  app.use('/fhir/R4/Binary', binaryRouter);
+  app.use(
+    ['/dicomweb', '/api/dicomweb', '/projects/:projectId/dicomweb', '/api/projects/:projectId/dicomweb'],
+    dicomRouter
+  );
+  app.use(
+    [
+      '/fhir/R4/Binary',
+      '/api/fhir/R4/Binary',
+      '/projects/:projectId/fhir/R4/Binary',
+      '/api/projects/:projectId/fhir/R4/Binary',
+    ],
+    binaryRouter
+  );
+  // Presigned uploads stream the raw body, so like binaryRouter this must precede the body parsers
+  app.use(
+    ['/storage', '/api/storage', '/projects/:projectId/storage', '/api/projects/:projectId/storage'],
+    storageRouter
+  );
 
   // Handle async batch by enqueueing job
-  app.post('/fhir/R4', authenticateRequest, asyncBatchHandler(config));
+  app.post(
+    ['/fhir/R4', '/api/fhir/R4', '/projects/:projectId/fhir/R4', '/api/projects/:projectId/fhir/R4'],
+    authenticateRequest,
+    asyncBatchHandler(config)
+  );
+
+  // Keep the unparsed JSON, which a Bot with Bot.rawBody set gets as its input
+  app.use(
+    BOT_EXECUTION_PATHS,
+    json({
+      type: JSON_TYPE,
+      limit: config.maxJsonSize,
+      verify: (_req, res, buf) => {
+        (res as Response).locals.rawBody = buf;
+      },
+    })
+  );
 
   app.use(urlencoded({ extended: false }));
   app.use(text({ type: [ContentType.TEXT, ContentType.HL7_V2] }));
@@ -229,39 +277,44 @@ export async function initApp(app: Express, config: MedplumServerConfig): Promis
   apiRouter.use('/admin/', adminRouter);
   apiRouter.use('/auth/', authRouter);
   apiRouter.use('/cds-services/', cdsRouter);
-  apiRouter.use('/dicom/PS3/', dicomRouter);
   apiRouter.use('/email/v1/', emailRouter);
   apiRouter.use('/fhir/R4/', fhirRouter);
   apiRouter.use('/fhircast/STU2/', fhircastSTU2Router);
   apiRouter.use('/fhircast/STU3/', fhircastSTU3Router);
+  // Some subscribers (e.g. the OHIF DICOM viewer) hardcode `hub.url` to `/api/hub`.
+  // Alias it to the latest FHIRcast version we support.
+  apiRouter.use('/hub/', fhircastSTU3Router);
   apiRouter.use('/keyvalue/v1/', keyValueRouter);
   apiRouter.use('/oauth2/', oauthRouter);
   apiRouter.use('/scim/v2/', scimRouter);
-  apiRouter.use('/storage/', storageRouter);
+  apiRouter.use('/shl/', smartHealthLinkRouter);
   apiRouter.use('/webhook/', webhookRouter);
 
   if (config.mcpEnabled) {
     apiRouter.use('/mcp', mcpRouter);
   }
 
+  app.use('/api/projects/:projectId/', apiRouter);
+  app.use('/projects/:projectId/', apiRouter);
   app.use('/api/', apiRouter);
   app.use('/', apiRouter);
   app.use(errorHandler);
   return server;
 }
 
-export async function initAppServices(config: MedplumServerConfig): Promise<void> {
-  loadStructureDefinitions();
+export async function initAppServices(config: ServerConfig): Promise<void> {
+  loadStructureDefinitions(config);
   initRedis(config);
   await initDatabase(config);
-  initWorkers(config);
+  await initWorkers(config);
   await seedDatabase(config);
   await initKeys(config);
   initBinaryStorage(config.binaryStorage);
+  runWorkers();
   initHeartbeat(config);
   initOtelHeartbeat();
   initServerRegistryHeartbeatListener();
-  await maybeAutoRunPendingPostDeployMigration();
+  await maybeAutoRunPendingPostDeployMigrationOnAllShards();
 }
 
 export async function shutdownApp(): Promise<void> {
@@ -278,6 +331,7 @@ export async function shutdownApp(): Promise<void> {
 
   await closeWorkers();
   await closeDatabase();
+  closeAgentCallbackSubscriber();
   await closeRedis();
   closeRateLimiter();
 
@@ -306,6 +360,7 @@ const loggingMiddleware = (req: Request, res: Response, next: NextFunction): voi
       status: res.writableFinished ? res.statusCode : 408,
       ua: req.get('User-Agent'),
       mode: ctx instanceof AuthenticatedRequestContext ? ctx.repo.mode : undefined,
+      fhirQuota: ctx?.fhirRateLimiter?.unitsConsumed,
     });
   });
 

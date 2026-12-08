@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+// Also runs in the `@medplum/core-node` project (see vite.config.ts)
 import type {
   Bot,
   Bundle,
@@ -15,7 +16,7 @@ import { randomUUID, webcrypto } from 'crypto';
 import PdfPrinter from 'pdfmake';
 import type { CustomTableLayout, TDocumentDefinitions, TFontDictionary } from 'pdfmake/interfaces';
 import { TextEncoder } from 'util';
-import type { Mock, Mocked, MockedFunction, MockInstance } from 'vitest';
+import type { Mock, Mocked, MockedFunction } from 'vitest';
 import { vi } from 'vitest';
 import { encodeBase64 } from './base64';
 import type { CdsRequest } from './cds';
@@ -27,9 +28,10 @@ import type {
   NewPatientRequest,
   NewProjectRequest,
   NewUserRequest,
+  ResourceModifiedEvent,
 } from './client';
 import { DEFAULT_ACCEPT, MedplumClient } from './client';
-import { createFakeJwt, mockFetch, mockFetchResponse } from './client-test-utils';
+import { createFakeJwt, mockFetch, mockFetchResponse, mockFetchWithStatus } from './client-test-utils';
 import { ContentType } from './contenttype';
 import * as environment from './environment';
 import {
@@ -45,13 +47,13 @@ import {
   unauthorizedTokenAudience,
   unauthorizedTokenExpired,
 } from './outcomes';
-import { MockAsyncClientStorage } from './storage';
+import { ClientStorage, MemoryStorage, MockAsyncClientStorage } from './storage';
 import { getDataType, isDataTypeLoaded, isProfileLoaded } from './typeschema/types';
 import type { ProfileResource, WithId } from './utils';
 import { createReference, sleep } from './utils';
 
-// Mock the environment module
-vi.mock('./environment');
+// Spy without replacing, so tests run against the real runtime; `locationUtils` is stubbed per test
+vi.mock('./environment', { spy: true });
 
 const mockEnvironment = environment as Mocked<typeof environment> & {
   locationUtils: {
@@ -61,6 +63,11 @@ const mockEnvironment = environment as Mocked<typeof environment> & {
     getOrigin: MockedFunction<() => string>;
   };
 };
+
+const isBrowser = typeof window !== 'undefined';
+
+// Node defaults to no caching, so tests of cache behavior opt in
+const cacheTime = 60000;
 
 const EXAMPLE_XML = `
 <note>
@@ -205,7 +212,6 @@ const profileExtensionSD = {
     ],
   },
 };
-// Default environment mocks - will be overridden in specific tests
 
 describe('Client', () => {
   beforeAll(() => {
@@ -214,13 +220,10 @@ describe('Client', () => {
   });
 
   beforeEach(() => {
-    localStorage.clear();
+    if (isBrowser) {
+      localStorage.clear();
+    }
     vi.resetAllMocks();
-    // Default to browser environment for most tests
-    mockEnvironment.isBrowserEnvironment.mockReturnValue(true);
-    mockEnvironment.getWindow.mockReturnValue(window);
-    mockEnvironment.isNodeEnvironment.mockReturnValue(false);
-    mockEnvironment.getBuffer.mockReturnValue(undefined);
   });
 
   test('Constructor', () => {
@@ -232,16 +235,18 @@ describe('Client', () => {
         })
     ).toThrow('Base URL must start with http or https');
 
-    const savedFetch = globalThis.fetch;
     vi.stubGlobal('fetch', undefined);
-    expect(
-      () =>
-        new MedplumClient({
-          clientId: 'xyz',
-          baseUrl: 'https://x/',
-        })
-    ).toThrow('Fetch not available in this environment');
-    vi.stubGlobal('fetch', savedFetch);
+    try {
+      expect(
+        () =>
+          new MedplumClient({
+            clientId: 'xyz',
+            baseUrl: 'https://x/',
+          })
+      ).toThrow('Fetch not available in this environment');
+    } finally {
+      vi.unstubAllGlobals();
+    }
 
     expect(
       () =>
@@ -259,7 +264,6 @@ describe('Client', () => {
         })
     ).not.toThrow();
 
-    window.fetch = vi.fn();
     expect(() => new MedplumClient()).not.toThrow();
   });
 
@@ -321,45 +325,48 @@ describe('Client', () => {
   });
 
   test('storagePrefix option', () => {
-    localStorage.clear();
+    // Back both clients with one shared store, standing in for browser localStorage
+    const backingStorage = new MemoryStorage();
+    vi.stubGlobal('localStorage', backingStorage);
+    try {
+      // Create client with custom storage prefix
+      const client = new MedplumClient({
+        baseUrl: 'https://example.com/',
+        storagePrefix: '@myapp:',
+        fetch: mockFetch(200, {}),
+      });
 
-    // Create client with custom storage prefix
-    const client = new MedplumClient({
-      baseUrl: 'https://example.com/',
-      storagePrefix: '@myapp:',
-      fetch: mockFetch(200, {}),
-    });
+      // Set some data through the client's storage
+      const storage = (client as any).storage;
+      storage.setString('testKey', 'testValue');
 
-    // Set some data through the client's storage
-    const storage = (client as any).storage;
-    storage.setString('testKey', 'testValue');
+      // Verify it's stored with the correct prefix in the backing storage
+      expect(backingStorage.getItem('@myapp:testKey')).toBe('testValue');
+      expect(backingStorage.getItem('testKey')).toBeNull();
 
-    // Verify it's stored with the correct prefix in localStorage
-    expect(localStorage.getItem('@myapp:testKey')).toBe('testValue');
-    expect(localStorage.getItem('testKey')).toBeNull();
+      // Verify we can retrieve it through the storage
+      expect(storage.getString('testKey')).toBe('testValue');
 
-    // Verify we can retrieve it through the storage
-    expect(storage.getString('testKey')).toBe('testValue');
+      // Test with objects
+      const testObject = { foo: 'bar', nested: { value: 123 } };
+      storage.setObject('config', testObject);
+      expect(backingStorage.getItem('@myapp:config')).toBeTruthy();
+      expect(storage.getObject('config')).toMatchObject(testObject);
 
-    // Test with objects
-    const testObject = { foo: 'bar', nested: { value: 123 } };
-    storage.setObject('config', testObject);
-    expect(localStorage.getItem('@myapp:config')).toBeTruthy();
-    expect(storage.getObject('config')).toMatchObject(testObject);
-
-    // Create another client without prefix - should not see prefixed data
-    const clientWithoutPrefix = new MedplumClient({
-      baseUrl: 'https://example.com/',
-      fetch: mockFetch(200, {}),
-    });
-    const unprefixedStorage = (clientWithoutPrefix as any).storage;
-    expect(unprefixedStorage.getString('testKey')).toBeUndefined();
-    expect(unprefixedStorage.getObject('config')).toBeUndefined();
-
-    localStorage.clear();
+      // Create another client without prefix - should not see prefixed data
+      const clientWithoutPrefix = new MedplumClient({
+        baseUrl: 'https://example.com/',
+        fetch: mockFetch(200, {}),
+      });
+      const unprefixedStorage = (clientWithoutPrefix as any).storage;
+      expect(unprefixedStorage.getString('testKey')).toBeUndefined();
+      expect(unprefixedStorage.getObject('config')).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  test('Restore from localStorage', async () => {
+  test.runIf(isBrowser)('Restore from localStorage', async () => {
     window.localStorage.setItem(
       'activeLogin',
       JSON.stringify({
@@ -416,7 +423,7 @@ describe('Client', () => {
     expect(client.isProjectAdmin()).toBe(false);
   });
 
-  test('Admin check', async () => {
+  test.runIf(isBrowser)('Admin check', async () => {
     window.localStorage.setItem(
       'activeLogin',
       JSON.stringify({
@@ -456,6 +463,42 @@ describe('Client', () => {
     expect(profile.id).toBe('123');
     expect(client.isSuperAdmin()).toBe(true);
     expect(client.isProjectAdmin()).toBe(true);
+  });
+
+  test.runIf(isBrowser)('syncStoredLoginProject updates stale project name after refresh', async () => {
+    // Stored login captured the project name at login time; it has since been renamed.
+    window.localStorage.setItem(
+      'activeLogin',
+      JSON.stringify({
+        accessToken: createFakeJwt({ client_id: '123', login_id: '123' }),
+        refreshToken: '456',
+        project: { reference: 'Project/123', display: 'Old Project Name' },
+        profile: { reference: 'Practitioner/123' },
+      })
+    );
+
+    const fetch = mockFetch(200, (url) => {
+      if (url.includes('auth/me')) {
+        return {
+          project: { resourceType: 'Project', id: '123', name: 'New Project Name' },
+          membership: { resourceType: 'ProjectMembership', id: '123' },
+          profile: { resourceType: 'Practitioner', id: '123' },
+          config: { resourceType: 'UserConfiguration', id: '123' },
+          accessPolicy: { resourceType: 'AccessPolicy', id: '123' },
+        };
+      }
+      return {};
+    });
+
+    const client = new MedplumClient({ baseUrl: 'https://x/', fetch });
+    expect(client.getActiveLogin()?.project.display).toBe('Old Project Name');
+
+    // refreshProfile() resolves auth/me and then syncs the live project name back to storage.
+    await client.getProfileAsync();
+
+    expect(client.getActiveLogin()?.project.display).toBe('New Project Name');
+    const updatedLogin = client.getLogins().find((login) => login.profile.reference === 'Practitioner/123');
+    expect(updatedLogin?.project.display).toBe('New Project Name');
   });
 
   test('Clear', () => {
@@ -702,16 +745,12 @@ describe('Client', () => {
 
   describe('Get external auth redirect URI', () => {
     let client: MedplumClient;
-    let consoleErrorSpy: MockInstance;
+    let storage: MemoryStorage;
 
     beforeAll(() => {
-      consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      storage = new MemoryStorage();
       const fetch = mockFetch(200, {});
-      client = new MedplumClient({ fetch });
-    });
-
-    afterAll(() => {
-      consoleErrorSpy.mockRestore();
+      client = new MedplumClient({ fetch, storage: new ClientStorage(storage) });
     });
 
     beforeEach(() => {
@@ -730,8 +769,7 @@ describe('Client', () => {
       );
       expect(result).toMatch(/https:\/\/auth\.example\.com\/authorize\?.+scope=/);
 
-      const codeVerifier = localStorage.getItem('codeVerifier');
-      expect(codeVerifier).toHaveLength(128);
+      expect(storage.getItem('codeVerifier')).toHaveLength(128);
 
       const { searchParams } = new URL(result);
       expect(searchParams.get('response_type')).toBe('code');
@@ -996,43 +1034,7 @@ describe('Client', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  test('Basic auth in browser', async () => {
-    // Mock browser environment (already set in beforeEach, but explicit for clarity)
-    mockEnvironment.isBrowserEnvironment.mockReturnValue(true);
-    mockEnvironment.getWindow.mockReturnValue(window);
-    mockEnvironment.isNodeEnvironment.mockReturnValue(false);
-    mockEnvironment.getBuffer.mockReturnValue(undefined);
-
-    const fetch = mockFetch(200, () => {
-      return { resourceType: 'Patient', id: '123' };
-    });
-
-    const client = new MedplumClient({ fetch });
-    client.setBasicAuth('test-client-id', 'test-client-secret');
-
-    const result2 = await client.readResource('Patient', '123');
-    expect(result2).toBeDefined();
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith(
-      'https://api.medplum.com/fhir/R4/Patient/123',
-      expect.objectContaining({
-        method: 'GET',
-        headers: {
-          Accept: DEFAULT_ACCEPT,
-          Authorization: 'Basic dGVzdC1jbGllbnQtaWQ6dGVzdC1jbGllbnQtc2VjcmV0',
-          'X-Medplum': 'extended',
-        },
-      })
-    );
-  });
-
-  test('Basic auth in Node.js', async () => {
-    // Mock Node.js environment
-    mockEnvironment.isBrowserEnvironment.mockReturnValue(false);
-    mockEnvironment.getWindow.mockReturnValue(undefined);
-    mockEnvironment.isNodeEnvironment.mockReturnValue(true);
-    mockEnvironment.getBuffer.mockReturnValue(Buffer);
-
+  test('Basic auth', async () => {
     const fetch = mockFetch(200, () => {
       return { resourceType: 'Patient', id: '123' };
     });
@@ -1329,7 +1331,7 @@ describe('Client', () => {
 
   test('HTTP GET', async () => {
     const fetch = mockFetch(200, {});
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     const request1 = client.get('Practitioner/123');
     const request2 = client.get('Practitioner/123');
     expect(request2).toBe(request1);
@@ -1446,6 +1448,278 @@ describe('Client', () => {
     expect(onUnauthenticated).toHaveBeenCalled();
   });
 
+  describe('Bounded 401 retry (terminal)', () => {
+    const clientId = 'test-client-id';
+    const clientSecret = 'test-client-secret';
+
+    /**
+     * Access token whose `exp` is far in the future, so `isAuthenticated()` returns true.
+     * Intentionally omits `login_id` so the token is not treated as a Medplum-server token
+     * (which would trigger an `auth/me` profile fetch unrelated to the 401 retry path).
+     * The `jti` discriminator keeps successive tokens byte-distinct so a test can tell a
+     * re-minted token apart from the rejected one.
+     * @param jti - Unique token id; defaults to a random UUID so each token is distinct.
+     * @returns A fake signed JWT string usable as a client access token.
+     */
+    function freshClientToken(jti = randomUUID()): string {
+      return createFakeJwt({ cid: clientId, jti, exp: Math.floor(Date.now() / 1000) + 3600 });
+    }
+
+    test('401 on a non-expired token forces exactly one re-mint then succeeds', async () => {
+      const firstToken = freshClientToken();
+      const secondToken = freshClientToken();
+      let mintCount = 0;
+      const seenFhirAuth: (string | undefined)[] = [];
+
+      const fetch = mockFetchWithStatus((url, options) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [200, { access_token: mintCount === 1 ? firstToken : secondToken }];
+        }
+        if (url.includes('Patient/123')) {
+          const auth = (options?.headers as Record<string, string> | undefined)?.['Authorization'];
+          seenFhirAuth.push(auth);
+          if (auth === `Bearer ${firstToken}`) {
+            return [401, unauthorized];
+          }
+          return [200, { resourceType: 'Patient', id: '123' }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+      expect(client.getAccessToken()).toBe(firstToken);
+
+      const result = await client.readResource('Patient', '123');
+      expect(result).toMatchObject({ resourceType: 'Patient', id: '123' });
+
+      expect(mintCount).toBe(2);
+      expect(client.getAccessToken()).toBe(secondToken);
+      expect(seenFhirAuth).toStrictEqual([`Bearer ${firstToken}`, `Bearer ${secondToken}`]);
+    });
+
+    test('401 then 401 is terminal and bounded (fetch hit at most twice)', async () => {
+      let fhirCount = 0;
+      let mintCount = 0;
+      const onUnauthenticated = vi.fn();
+
+      const fetch = mockFetchWithStatus((url) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [200, { access_token: freshClientToken() }];
+        }
+        if (url.includes('Patient/123')) {
+          fhirCount++;
+          return [401, unauthorized];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch, onUnauthenticated });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+
+      await expect(client.readResource('Patient', '123')).rejects.toThrow(new OperationOutcomeError(unauthorized));
+
+      expect(fhirCount).toBe(2);
+      expect(mintCount).toBe(2);
+      expect(onUnauthenticated).toHaveBeenCalled();
+    });
+
+    test('refresh-token client recovers from a 401 via the refresh grant', async () => {
+      const firstAccess = createFakeJwt({ login_id: '123', exp: Math.floor(Date.now() / 1000) + 3600 });
+      const secondAccess = createFakeJwt({ login_id: '456', exp: Math.floor(Date.now() / 1000) + 3600 });
+      let refreshGrantCount = 0;
+
+      const fetch = mockFetchWithStatus((url, options) => {
+        if (url.includes('oauth2/token')) {
+          const body = String(options?.body ?? '');
+          if (body.includes('grant_type=refresh_token')) {
+            refreshGrantCount++;
+          }
+          return [
+            200,
+            {
+              access_token: secondAccess,
+              refresh_token: createFakeJwt({ client_id: '123' }),
+              profile: { reference: 'Patient/123' },
+            },
+          ];
+        }
+        if (url.includes('auth/me')) {
+          return [200, { profile: { resourceType: 'Patient', id: '123' } }];
+        }
+        if (url.includes('Patient/123')) {
+          const auth = (options?.headers as Record<string, string> | undefined)?.['Authorization'];
+          return auth === `Bearer ${firstAccess}` ? [401, unauthorized] : [200, { resourceType: 'Patient', id: '123' }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setAccessToken(firstAccess, createFakeJwt({ client_id: '123' }));
+
+      const result = await client.readResource('Patient', '123');
+      expect(result).toMatchObject({ resourceType: 'Patient', id: '123' });
+      expect(refreshGrantCount).toBe(1);
+      expect(client.getAccessToken()).toBe(secondAccess);
+    });
+
+    test('transient 5xx retries do not consume the 401 budget', async () => {
+      const firstToken = freshClientToken();
+      const secondToken = freshClientToken();
+      let mintCount = 0;
+      let serverErrorServed = false;
+
+      const fetch = mockFetchWithStatus((url, options) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [200, { access_token: mintCount === 1 ? firstToken : secondToken }];
+        }
+        if (url.includes('Patient/123')) {
+          const auth = (options?.headers as Record<string, string> | undefined)?.['Authorization'];
+          if (!serverErrorServed) {
+            serverErrorServed = true;
+            return [500, serverError(new Error('transient'))];
+          }
+          if (auth === `Bearer ${firstToken}`) {
+            return [401, unauthorized];
+          }
+          return [200, { resourceType: 'Patient', id: '123' }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+
+      vi.useFakeTimers();
+      try {
+        const promise = client.readResource('Patient', '123');
+        await vi.runAllTimersAsync();
+        const result = await promise;
+        expect(result).toMatchObject({ resourceType: 'Patient', id: '123' });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mintCount).toBe(2);
+      expect(client.getAccessToken()).toBe(secondToken);
+    });
+
+    test('concurrent 401s collapse to a single re-mint (single-flight) with independent budgets', async () => {
+      const firstToken = freshClientToken();
+      const secondToken = freshClientToken();
+      let mintCount = 0;
+      let fhirCount = 0;
+
+      const fetch = mockFetchWithStatus((url, options) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [200, { access_token: mintCount === 1 ? firstToken : secondToken }];
+        }
+        if (url.includes('Patient/')) {
+          fhirCount++;
+          const auth = (options?.headers as Record<string, string> | undefined)?.['Authorization'];
+          if (auth === `Bearer ${firstToken}`) {
+            return [401, unauthorized];
+          }
+          const id = url.split('Patient/')[1];
+          return [200, { resourceType: 'Patient', id }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+      expect(mintCount).toBe(1);
+
+      const results = await Promise.all([
+        client.readResource('Patient', 'a'),
+        client.readResource('Patient', 'b'),
+        client.readResource('Patient', 'c'),
+      ]);
+
+      expect(results.map((r) => r.id)).toStrictEqual(['a', 'b', 'c']);
+      expect(mintCount).toBe(2);
+      expect(fhirCount).toBe(6);
+      expect(client.getAccessToken()).toBe(secondToken);
+    });
+
+    test('happy path (200) issues no extra token mint', async () => {
+      const token = freshClientToken();
+      let mintCount = 0;
+      let fhirCount = 0;
+
+      const fetch = mockFetchWithStatus((url) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [200, { access_token: token }];
+        }
+        if (url.includes('Patient/123')) {
+          fhirCount++;
+          return [200, { resourceType: 'Patient', id: '123' }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+
+      const result = await client.readResource('Patient', '123');
+      expect(result).toMatchObject({ resourceType: 'Patient', id: '123' });
+      expect(mintCount).toBe(1);
+      expect(fhirCount).toBe(1);
+    });
+
+    test('Medplum-server token: 401 recovery still re-mints and refreshes the profile', async () => {
+      const firstToken = createFakeJwt({ cid: clientId, login_id: 'L1', exp: Math.floor(Date.now() / 1000) + 3600 });
+      const secondToken = createFakeJwt({ cid: clientId, login_id: 'L2', exp: Math.floor(Date.now() / 1000) + 3600 });
+      let mintCount = 0;
+      let authMeCount = 0;
+      let fhirCount = 0;
+
+      const fetch = mockFetchWithStatus((url, options) => {
+        if (url.includes('oauth2/token')) {
+          mintCount++;
+          return [
+            200,
+            {
+              access_token: mintCount === 1 ? firstToken : secondToken,
+              refresh_token: createFakeJwt({ client_id: clientId }),
+              profile: { reference: 'Patient/1' },
+            },
+          ];
+        }
+        if (url.includes('auth/me')) {
+          authMeCount++;
+          return [200, { profile: { resourceType: 'Patient', id: '1' } }];
+        }
+        if (url.includes('Patient/1')) {
+          fhirCount++;
+          const auth = (options?.headers as Record<string, string> | undefined)?.['Authorization'];
+          return auth === `Bearer ${firstToken}` ? [401, unauthorized] : [200, { resourceType: 'Patient', id: '1' }];
+        }
+        return [200, {}];
+      });
+
+      const client = new MedplumClient({ fetch });
+      client.setBasicAuth(clientId, clientSecret);
+      await client.startClientLogin(clientId, clientSecret);
+
+      const result = await client.readResource('Patient', '1');
+      expect(result).toMatchObject({ resourceType: 'Patient', id: '1' });
+      expect(mintCount).toBe(2);
+      expect(fhirCount).toBe(2);
+      expect(authMeCount).toBe(2);
+      expect(client.getAccessToken()).toBe(secondToken);
+    });
+  });
+
   test('fhirUrl', () => {
     const client = new MedplumClient({ fetch: vi.fn() });
     expect(client.fhirUrl().toString()).toBe('https://api.medplum.com/fhir/R4/');
@@ -1477,6 +1751,15 @@ describe('Client', () => {
     expect(() => client.readResource('Patient', undefined as unknown as string)).toThrow(
       'The "id" parameter cannot be null, undefined, or an empty string.'
     );
+  });
+
+  test('Resource type and id stay single path segments', async () => {
+    const fetch = mockFetch(200, {});
+    const client = new MedplumClient({ fetch });
+    await client.readHistory('Patient', 'a/b?c');
+    expect(fetch.mock.calls[0][0]).toBe('https://api.medplum.com/fhir/R4/Patient/a%2Fb%3Fc/_history');
+    expect(() => client.readResource('Patient', '..')).toThrow('Invalid FHIR URL path');
+    await expect(client.readReference({ reference: 'Patient/..' })).rejects.toThrow('Invalid reference');
   });
 
   test('Read reference', async () => {
@@ -1556,7 +1839,7 @@ describe('Client', () => {
 
   test('Read cached resource', async () => {
     const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     expect(client.getCached('Patient', '123')).toBeUndefined(); // Nothing in the cache
     const readPromise = client.readResource('Patient', '123');
     expect(client.getCached('Patient', '123')).toBeUndefined(); // Promise in the cache
@@ -1592,7 +1875,7 @@ describe('Client', () => {
 
   test('Read cached reference', async () => {
     const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     const reference = { reference: 'Patient/123' };
     expect(client.getCachedReference(reference)).toBeUndefined();
     const readPromise = client.readReference(reference);
@@ -1989,6 +2272,27 @@ describe('Client', () => {
         })
       );
     });
+
+    test('C-CDA -- File read error', async () => {
+      class FailingFileReader {
+        error = new Error('read failed');
+        onerror: (() => void) | null = null;
+        readAsText(): void {
+          queueMicrotask(() => this.onerror?.());
+        }
+      }
+      vi.stubGlobal('FileReader', FailingFileReader);
+      try {
+        const fetch = mockFetch(200, {});
+        const client = new MedplumClient({ fetch });
+        await expect(
+          client.createAttachment({ data: new File([EXAMPLE_CCDA], 'cda.xml'), contentType: ContentType.XML })
+        ).rejects.toThrow('read failed');
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   test('Create attachment (deprecated legacy version)', async () => {
@@ -2088,7 +2392,7 @@ describe('Client', () => {
     );
   });
 
-  test('Create binary with progress event listener', async () => {
+  test.runIf(isBrowser)('Create binary with progress event listener', async () => {
     const xhrMock: Partial<XMLHttpRequest> = {
       open: vi.fn(),
       send: vi.fn(),
@@ -2324,7 +2628,7 @@ describe('Client', () => {
   test('Request schema', async () => {
     const fetch = mockFetch(200, schemaResponse);
 
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
 
     // Issue two requests simultaneously
     const request1 = client.requestSchema('Patient');
@@ -2341,7 +2645,7 @@ describe('Client', () => {
       entry: [{ resource: profileSD }],
     });
 
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
 
     // Issue two requests simultaneously
     const request1 = client.requestProfileSchema(patientProfileUrl);
@@ -2359,7 +2663,7 @@ describe('Client', () => {
       entry: [{ resource: profileSD }, { resource: profileExtensionSD }],
     });
 
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
 
     // Issue two requests simultaneously
     const request1 = client.requestProfileSchema(patientProfileUrl, { expandProfile: true });
@@ -2418,7 +2722,7 @@ describe('Client', () => {
       resourceType: 'Bundle',
       entry: [{ resource: { resourceType: 'Patient', id: '123' } }],
     });
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     const promise1 = client.searchOne('Patient', 'name:contains=alice');
     expect(() => promise1.read()).toThrow();
     const promise2 = client.searchOne('Patient', 'name:contains=alice');
@@ -2462,7 +2766,7 @@ describe('Client', () => {
       resourceType: 'Bundle',
       entry: [{ resource: { resourceType: 'Patient', id: '123' } }],
     });
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     const promise1 = client.searchResources('Patient', '_count=1&name:contains=alice');
     expect(() => promise1.read()).toThrow();
     const promise2 = client.searchResources('Patient', '_count=1&name:contains=alice');
@@ -2479,7 +2783,7 @@ describe('Client', () => {
       resourceType: 'Bundle',
       entry: [{ resource: { resourceType: 'Patient', id: '123' } }],
     });
-    const client = new MedplumClient({ fetch });
+    const client = new MedplumClient({ fetch, cacheTime });
     const result = await client.search('Patient');
     expect(result).toBeDefined();
     expect(client.getCachedReference(createReference(result.entry?.[0]?.resource as Patient))).toBeDefined();
@@ -2989,7 +3293,7 @@ describe('Client', () => {
     );
   });
 
-  test('Storage events', async () => {
+  test.runIf(isBrowser)('Storage events', async () => {
     // Mock locationUtils.reload
     const mockReload = vi.fn();
     mockEnvironment.locationUtils.reload.mockImplementation(mockReload);
@@ -3666,6 +3970,58 @@ describe('Client', () => {
       );
       expect(await blob.text()).toStrictEqual(`${baseUrl}${fhirUrlPath}Binary/fake-id`);
     });
+
+    test('Downloading external URLs should NOT include credentials', async () => {
+      const externalUrl = 'https://external-site.example.com/document.pdf';
+      const fetch = mockFetch(200, () => 'external content');
+      const client = new MedplumClient({ fetch, baseUrl, fhirUrlPath });
+      client.setAccessToken(accessToken);
+      await client.download(externalUrl);
+
+      // Verify the Authorization header was NOT sent to external URL
+      expect(fetch).toHaveBeenCalledWith(
+        externalUrl,
+        expect.objectContaining({
+          headers: {
+            Accept: '*/*',
+            'X-Medplum': 'extended',
+          },
+        })
+      );
+
+      // Verify Authorization header is NOT present
+      const callArgs = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(callArgs[1].headers.Authorization).toBeUndefined();
+
+      // Verify credentials are NOT included for external URLs
+      expect(callArgs[1].credentials).toBeUndefined();
+    });
+
+    test('Downloading from baseUrl path should include credentials', async () => {
+      // URLs under the baseUrl should still get credentials (legitimate Medplum endpoints)
+      const internalUrl = 'https://api.medplum.com/admin/projects/123';
+      const fetch = mockFetch(200, () => 'internal content');
+      const client = new MedplumClient({ fetch, baseUrl, fhirUrlPath });
+      client.setAccessToken(accessToken);
+      await client.download(internalUrl);
+
+      // Verify the Authorization header WAS sent to internal URL
+      const callArgs = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(callArgs[1].headers.Authorization).toBe(`Bearer ${accessToken}`);
+      expect(callArgs[1].credentials).toBe('include');
+    });
+
+    test('Downloading from subdomain should NOT include credentials', async () => {
+      const externalUrl = 'https://evil.api.medplum.com/malicious';
+      const fetch = mockFetch(200, () => 'external content');
+      const client = new MedplumClient({ fetch, baseUrl, fhirUrlPath });
+      client.setAccessToken(accessToken);
+      await client.download(externalUrl);
+
+      // Verify the Authorization header was NOT sent
+      const callArgs = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(callArgs[1].headers.Authorization).toBeUndefined();
+    });
   });
 
   describe('Media', () => {
@@ -3817,6 +4173,47 @@ describe('Client', () => {
       });
       expect(fetch).toHaveBeenCalledTimes(4);
       expect((response as any).resourceType).toStrictEqual('Patient');
+    });
+
+    test('Status polls do not resend the request body', async () => {
+      const fetch = vi.fn();
+
+      // First time, return 202 Accepted with Content-Location
+      fetch.mockImplementationOnce(async () =>
+        mockFetchResponse(202, {}, { 'content-location': 'https://example.com/content-location/1' })
+      );
+
+      // Second time, return 202 Accepted with Content-Location
+      fetch.mockImplementationOnce(async () =>
+        mockFetchResponse(202, {}, { 'content-location': 'https://example.com/content-location/1' })
+      );
+
+      // Third time, return 200 with JSON
+      fetch.mockImplementationOnce(async () => mockFetchResponse(200, { resourceType: 'AsyncJob' }));
+
+      const client = new MedplumClient({ fetch });
+      await client.startAsyncRequest('/test', {
+        method: 'POST',
+        body: '{"resourceType":"Patient"}',
+        pollStatusOnAccepted: true,
+        pollStatusPeriod: 1,
+      });
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      // The initial request carries the body and the Prefer header
+      const initialOptions = fetch.mock.calls[0][1];
+      expect(initialOptions.method).toStrictEqual('POST');
+      expect(initialOptions.body).toStrictEqual('{"resourceType":"Patient"}');
+      expect(initialOptions.headers['Prefer']).toStrictEqual('respond-async');
+
+      // Status polls must be GETs without a body (fetch throws
+      // "Request with GET/HEAD method cannot have body" otherwise)
+      // and without the Prefer header
+      for (const [, pollOptions] of fetch.mock.calls.slice(1)) {
+        expect(pollOptions.method).toStrictEqual('GET');
+        expect(pollOptions.body).toBeUndefined();
+        expect(pollOptions.headers['Prefer']).toBeUndefined();
+      }
     });
   });
 
@@ -4286,8 +4683,8 @@ describe('Client', () => {
   test('Do not use cache with on-behalf-of header object', async () => {
     const fetch = mockFetch(200, {});
     const client = new MedplumClient({ fetch });
-    const request1 = await client.get('Practitioner/123', { headers: { 'x-medplum-on-behalf-of': 'Patient/123' } });
-    const request2 = client.get('Practitioner/123', { headers: { 'x-medplum-on-behalf-of': 'Patient/456' } });
+    const request1 = await client.get('Practitioner/123', { headers: { 'X-Medplum-On-Behalf-Of': 'Patient/123' } });
+    const request2 = client.get('Practitioner/123', { headers: { 'X-Medplum-On-Behalf-Of': 'Patient/456' } });
     expect(request2).not.toBe(request1);
 
     const response1 = await request1;
@@ -4295,6 +4692,46 @@ describe('Client', () => {
     const response2 = await request2;
     expect(response2).toBeDefined();
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('Do not use cache with on-behalf-of header object mixed case', async () => {
+    const fetch = mockFetch(200, {});
+    const client = new MedplumClient({ fetch });
+    const request1 = await client.get('Practitioner/123', { headers: { 'X-Medplum-On-Behalf-Of': 'Patient/123' } });
+    const request2 = client.get('Practitioner/123', { headers: { 'X-Medplum-On-Behalf-Of': 'Patient/456' } });
+    expect(request2).not.toBe(request1);
+
+    const response1 = await request1;
+    expect(response1).toBeDefined();
+    const response2 = await request2;
+    expect(response2).toBeDefined();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('Do not auto batch requests with on-behalf-of header', async () => {
+    const fetch = mockFetch(200, { resourceType: 'Bundle', type: 'searchset' });
+    const client = new MedplumClient({ fetch, autoBatchTime: 50 });
+
+    await Promise.all([
+      client.search('Patient', undefined, { headers: { 'X-Medplum-On-Behalf-Of': 'ProjectMembership/123' } }),
+      client.search('Observation', undefined, { headers: { 'X-Medplum-On-Behalf-Of': 'ProjectMembership/456' } }),
+    ]);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledWith(
+      'https://api.medplum.com/fhir/R4/Patient',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ 'X-Medplum-On-Behalf-Of': 'ProjectMembership/123' }),
+      })
+    );
+    expect(fetch).toHaveBeenCalledWith(
+      'https://api.medplum.com/fhir/R4/Observation',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ 'X-Medplum-On-Behalf-Of': 'ProjectMembership/456' }),
+      })
+    );
   });
 
   test('Do not use cache with on-behalf-of header array', async () => {
@@ -4365,6 +4802,63 @@ describe('Client', () => {
     await expect(getPromise2).resolves.toEqual(patient);
   });
 
+  test('Aborting after a request settles keeps the cached result', async () => {
+    const patient: Patient = { resourceType: 'Patient', id: '123' };
+    const fetch = mockFetch(200, () => patient);
+    const client = new MedplumClient({ fetch, cacheTime });
+    const controller = new AbortController();
+
+    await expect(client.get(client.fhirUrl('Patient', '123'), { signal: controller.signal })).resolves.toEqual(patient);
+    controller.abort();
+
+    await expect(client.get(client.fhirUrl('Patient', '123'))).resolves.toEqual(patient);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('Aborting a replaced request keeps the newer cache entry', async () => {
+    const patient: Patient = { resourceType: 'Patient', id: '123' };
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce((async (_url: string, options?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => {
+            const abortError = new Error('Request aborted');
+            abortError.name = 'AbortError';
+            reject(abortError);
+          });
+        });
+      }) satisfies FetchLike)
+      .mockImplementation(async () => mockFetchResponse(200, patient));
+
+    const client = new MedplumClient({ fetch, cacheTime });
+    const controller = new AbortController();
+
+    const getPromise1 = client.get(client.fhirUrl('Patient', '123'), { signal: controller.signal });
+    await expect(client.get(client.fhirUrl('Patient', '123'), { cache: 'reload' })).resolves.toEqual(patient);
+
+    controller.abort();
+    await expect(getPromise1).rejects.toThrow('Request aborted');
+
+    await expect(client.get(client.fhirUrl('Patient', '123'))).resolves.toEqual(patient);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('Requests sent with an already-aborted signal are not cached', async () => {
+    const patient: Patient = { resourceType: 'Patient', id: '123' };
+    const fetch = vi.fn((async (_url: string, options?: RequestInit) => {
+      options?.signal?.throwIfAborted();
+      return mockFetchResponse(200, patient);
+    }) satisfies FetchLike);
+
+    const client = new MedplumClient({ fetch });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(client.get(client.fhirUrl('Patient', '123'), { signal: controller.signal })).rejects.toThrow();
+    await expect(client.get(client.fhirUrl('Patient', '123'))).resolves.toEqual(patient);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   test('Browser ReadableStream uses duplex half', async () => {
     const fetch = mockFetch(200, { success: true });
     const client = new MedplumClient({ fetch });
@@ -4412,6 +4906,150 @@ describe('Client', () => {
         duplex: 'half',
       })
     );
+  });
+
+  describe('Client events', () => {
+    test('Throwing event listener does not affect the caller', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      client.addEventListener('resourceModified', () => {
+        throw new Error('listener error');
+      });
+
+      const patient = await client.createResource<Patient>({ resourceType: 'Patient' });
+
+      expect(patient).toBeDefined();
+      expect(consoleError).toHaveBeenCalled();
+      consoleError.mockRestore();
+    });
+
+    test('resourceModified on create', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      const patient = await client.createResource<Patient>({ resourceType: 'Patient' });
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'create', id: '123' });
+      expect(events[0].resource).toBe(patient);
+    });
+
+    test('resourceModified on createResourceIfNoneExist', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.createResourceIfNoneExist<Patient>({ resourceType: 'Patient' }, 'identifier=123');
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'create', id: '123' });
+    });
+
+    test('resourceModified on update', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.updateResource<Patient>({ resourceType: 'Patient', id: '123' });
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'update', id: '123' });
+    });
+
+    test('No resourceModified on update not modified', async () => {
+      const fetch = mockFetch(304, {});
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.updateResource<Patient>({ resourceType: 'Patient', id: '123' });
+
+      expect(events).toHaveLength(0);
+    });
+
+    test('resourceModified on upsert', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.upsertResource<Patient>({ resourceType: 'Patient' }, 'identifier=123');
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'update', id: '123' });
+    });
+
+    test('resourceModified on patch', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: '123' });
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.patchResource('Patient', '123', [{ op: 'replace', path: '/active', value: true }]);
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'patch', id: '123' });
+    });
+
+    test('resourceModified on delete', async () => {
+      const fetch = mockFetch(200, {});
+      const client = new MedplumClient({ fetch });
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+
+      await client.deleteResource('Patient', '123');
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Patient', operation: 'delete', id: '123' });
+      expect(events[0].resource).toBeUndefined();
+    });
+
+    test('notifyResourceModified dispatches and invalidates search cache', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Bundle', type: 'searchset', entry: [] });
+      const client = new MedplumClient({ fetch, cacheTime });
+      await client.search('Slot');
+      await client.search('Slot');
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      const events: ResourceModifiedEvent[] = [];
+      client.addEventListener('resourceModified', (e) => events.push(e.payload));
+      client.notifyResourceModified({ resourceType: 'Slot', operation: 'update' });
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resourceType: 'Slot', operation: 'update' });
+
+      await client.search('Slot');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    test('notifyResourceModified caches the provided resource', async () => {
+      const fetch = mockFetch(200, {});
+      const client = new MedplumClient({ fetch, cacheTime });
+      const patient: WithId<Patient> = { resourceType: 'Patient', id: 'p1' };
+
+      client.notifyResourceModified({ resourceType: 'Patient', operation: 'update', id: 'p1', resource: patient });
+
+      const read = await client.readResource('Patient', 'p1');
+      expect(read).toBe(patient);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('notifyResourceModified on delete invalidates the cached read', async () => {
+      const fetch = mockFetch(200, { resourceType: 'Patient', id: 'p1' });
+      const client = new MedplumClient({ fetch });
+      await client.readResource('Patient', 'p1');
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      client.notifyResourceModified({ resourceType: 'Patient', operation: 'delete', id: 'p1' });
+
+      await client.readResource('Patient', 'p1');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
   });
 });
 
