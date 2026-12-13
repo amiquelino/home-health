@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
 import type { Patient, Practitioner, Task } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { render } from '../../test-utils/render';
 import { TaskListItem } from './TaskListItem';
 
 describe('TaskListItem', () => {
@@ -16,14 +16,12 @@ describe('TaskListItem', () => {
     medplum = new MockClient();
   });
 
-  const setup = (task: Task, selectedTask?: Task, getTaskUri?: (task: Task) => string): ReturnType<typeof render> => {
+  const setup = (task: Task, getTaskUri?: (task: Task) => string): ReturnType<typeof render> => {
     const defaultGetTaskUri = (t: Task): string => `/Task/${t.id}`;
     return render(
       <MemoryRouter>
         <MedplumProvider medplum={medplum}>
-          <MantineProvider>
-            <TaskListItem task={task} selectedTask={selectedTask} getTaskUri={getTaskUri ?? defaultGetTaskUri} />
-          </MantineProvider>
+          <TaskListItem task={task} getTaskUri={getTaskUri ?? defaultGetTaskUri} />
         </MedplumProvider>
       </MemoryRouter>
     );
@@ -102,11 +100,6 @@ describe('TaskListItem', () => {
     expect(await screen.findByText('Assigned to Jane Smith')).toBeInTheDocument();
   });
 
-  test('highlights selected task', () => {
-    setup(mockTask, mockTask);
-    expect(screen.getByText('Test Task')).toBeInTheDocument();
-  });
-
   test('uses getTaskUri URL', () => {
     setup(mockTask);
     const link = screen.getByRole('link');
@@ -120,9 +113,7 @@ describe('TaskListItem', () => {
     render(
       <MemoryRouter>
         <MedplumProvider medplum={medplum}>
-          <MantineProvider>
-            <TaskListItem task={mockTask} selectedTask={undefined} getTaskUri={getTaskUri} />
-          </MantineProvider>
+          <TaskListItem task={mockTask} getTaskUri={getTaskUri} />
         </MedplumProvider>
       </MemoryRouter>
     );
@@ -135,9 +126,7 @@ describe('TaskListItem', () => {
     render(
       <MemoryRouter>
         <MedplumProvider medplum={medplum}>
-          <MantineProvider>
-            <TaskListItem task={mockTask} selectedTask={undefined} getTaskUri={getTaskUri} />
-          </MantineProvider>
+          <TaskListItem task={mockTask} getTaskUri={getTaskUri} />
         </MedplumProvider>
       </MemoryRouter>
     );

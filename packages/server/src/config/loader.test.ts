@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import fs from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { vi } from 'vitest';
+import * as awsConfigModule from '../cloud/aws/config';
+import * as azureConfigModule from '../cloud/azure/config';
+import * as gcpConfigModule from '../cloud/gcp/config';
+import { GLOBAL_SHARD_ID, PLACEHOLDER_SHARD_ID, TODO_SHARD_ID } from '../fhir/sharding';
+import { globalLogger } from '../logger';
 import { getConfig, loadConfig, loadTestConfig } from './loader';
 
 describe('Config', () => {
@@ -20,10 +28,9 @@ describe('Config', () => {
 
   test('getConfig before loading', async () => {
     // Use isolateModules to get a fresh module where cachedConfig is undefined
-    await jest.isolateModulesAsync(async () => {
-      const { getConfig: freshGetConfig } = await import('./loader');
-      expect(() => freshGetConfig()).toThrow('Config not loaded');
-    });
+    vi.resetModules();
+    const { getConfig: freshGetConfig } = await import('./loader');
+    expect(() => freshGetConfig()).toThrow('Config not loaded');
   });
 
   test('Unrecognized config', async () => {
@@ -31,11 +38,8 @@ describe('Config', () => {
   });
 
   test('Load config file', async () => {
-    const readFileSyncSpy = jest.spyOn(fs, 'readFileSync');
-
     const config = await loadConfig('file:medplum.config.json');
 
-    expect(readFileSyncSpy).toHaveBeenCalled();
     expect(config).toBeDefined();
     expect(config.baseUrl).toBeDefined();
     expect(getConfig()).toBe(config);
@@ -72,7 +76,42 @@ describe('Config', () => {
     expect(config.redis.tls).toStrictEqual({});
     expect(config.database.ssl).toStrictEqual({ require: true });
     expect(config.smtp?.host).toStrictEqual('smtp.example.com');
+    expect(config.autoDownloadEnabled).toBe(true);
     expect(getConfig()).toBe(config);
+  });
+
+  test('Load database SSL env config', async () => {
+    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
+    setEnv('MEDPLUM_DATABASE_SSL_REQUIRE', 'true');
+    setEnv('MEDPLUM_DATABASE_SSL_REJECT_UNAUTHORIZED', 'true');
+    setEnv('MEDPLUM_DATABASE_SSL_CA', 'DatabaseSslCa');
+
+    const config = await loadConfig('env');
+    expect(config.database.ssl).toStrictEqual({
+      require: true,
+      rejectUnauthorized: true,
+      ca: 'DatabaseSslCa',
+    });
+  });
+
+  test('Load readonly database env config', async () => {
+    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
+    setEnv('MEDPLUM_READONLY_DATABASE_HOST', 'readonly.example.com');
+    setEnv('MEDPLUM_READONLY_DATABASE_PORT', '5432');
+    setEnv('MEDPLUM_READONLY_DATABASE_MAX_CONNECTIONS', '5');
+    setEnv('MEDPLUM_READONLY_DATABASE_SSL_REQUIRE', 'true');
+    setEnv('MEDPLUM_READONLY_DATABASE_SSL_REJECT_UNAUTHORIZED', 'false');
+
+    const config = await loadConfig('env');
+    expect(config.readonlyDatabase).toStrictEqual({
+      host: 'readonly.example.com',
+      port: 5432,
+      maxConnections: 5,
+      ssl: {
+        require: true,
+        rejectUnauthorized: false,
+      },
+    });
   });
 
   test('Env config ignores non-MEDPLUM_ variables', async () => {
@@ -95,16 +134,34 @@ describe('Config', () => {
     expect(config.appBaseUrl).toStrictEqual('http://localhost:4000');
   });
 
+  test('Warns about unsupported botCustomFunctionsEnabled setting', async () => {
+    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
+    setEnv('MEDPLUM_BOT_CUSTOM_FUNCTIONS_ENABLED', 'true');
+    const warnSpy = vi.spyOn(globalLogger, 'warn').mockImplementation(() => undefined);
+    try {
+      await loadConfig('env');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'The botCustomFunctionsEnabled config setting is no longer supported and is ignored'
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   test('Env config boolean values', async () => {
     setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
     setEnv('MEDPLUM_REGISTER_ENABLED', 'true');
     setEnv('MEDPLUM_LOG_REQUESTS', 'false');
-    setEnv('MEDPLUM_BOT_CUSTOM_FUNCTIONS_ENABLED', 'true');
+    setEnv('MEDPLUM_RATE_LIMITS_ENABLED', 'false');
+    setEnv('MEDPLUM_AUTO_DOWNLOAD_ENABLED', 'false');
+    setEnv('MEDPLUM_REQUIRE_VERIFIED_EMAIL_FOR_PROJECT_CREATION', 'false');
 
     const config = await loadConfig('env');
     expect(config.registerEnabled).toBe(true);
     expect(config.logRequests).toBe(false);
-    expect(config.botCustomFunctionsEnabled).toBe(true);
+    expect(config.rateLimitsEnabled).toBe(false);
+    expect(config.autoDownloadEnabled).toBe(false);
+    expect(config.requireVerifiedEmailForProjectCreation).toBe(false);
   });
 
   test('Env config externalAuthProviders as JSON array', async () => {
@@ -126,6 +183,7 @@ describe('Config', () => {
     setEnv('MEDPLUM_ACCURATE_COUNT_THRESHOLD', '500000');
     setEnv('MEDPLUM_SHUTDOWN_TIMEOUT_MILLISECONDS', '60000');
     setEnv('MEDPLUM_DEFAULT_RATE_LIMIT', '100');
+    setEnv('MEDPLUM_DEFAULT_MFA_RATE_LIMIT', '12');
     setEnv('MEDPLUM_BCRYPT_HASH_SALT', '12');
 
     const config = await loadConfig('env');
@@ -133,6 +191,7 @@ describe('Config', () => {
     expect(config.accurateCountThreshold).toStrictEqual(500000);
     expect(config.shutdownTimeoutMilliseconds).toStrictEqual(60000);
     expect(config.defaultRateLimit).toStrictEqual(100);
+    expect(config.defaultMfaRateLimit).toStrictEqual(12);
     expect(config.bcryptHashSalt).toStrictEqual(12);
   });
 
@@ -189,10 +248,12 @@ describe('Config', () => {
   test('Env config bullmq prefix', async () => {
     setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
     setEnv('MEDPLUM_BULLMQ_CONCURRENCY', '10');
+    setEnv('MEDPLUM_BULLMQ_LIMITER', '{"max":2,"duration":1000}');
 
     const config = await loadConfig('env');
     expect(config.bullmq).toBeDefined();
     expect(config.bullmq?.concurrency).toStrictEqual(10);
+    expect(config.bullmq?.limiter).toStrictEqual({ max: 2, duration: 1000 });
   });
 
   test('Env config fission prefix', async () => {
@@ -290,41 +351,26 @@ describe('Config', () => {
 
   test('Load AWS config', async () => {
     const mockConfig = { baseUrl: 'http://aws.example.com', database: {}, redis: {} };
-    jest.mock('../cloud/aws/config', () => ({
-      loadAwsConfig: jest.fn().mockResolvedValue(mockConfig),
-    }));
-
-    await jest.isolateModulesAsync(async () => {
-      const { loadConfig: freshLoadConfig } = await import('./loader');
-      const config = await freshLoadConfig('aws:my-ssm-path');
-      expect(config.baseUrl).toStrictEqual('http://aws.example.com');
-    });
+    const loadAwsConfigSpy = vi.spyOn(awsConfigModule, 'loadAwsConfig').mockResolvedValue(mockConfig as never);
+    const config = await loadConfig('aws:my-ssm-path');
+    expect(config.baseUrl).toStrictEqual('http://aws.example.com');
+    loadAwsConfigSpy.mockRestore();
   });
 
   test('Load GCP config', async () => {
     const mockConfig = { baseUrl: 'http://gcp.example.com', database: {}, redis: {} };
-    jest.mock('../cloud/gcp/config', () => ({
-      loadGcpConfig: jest.fn().mockResolvedValue(mockConfig),
-    }));
-
-    await jest.isolateModulesAsync(async () => {
-      const { loadConfig: freshLoadConfig } = await import('./loader');
-      const config = await freshLoadConfig('gcp:my-project');
-      expect(config.baseUrl).toStrictEqual('http://gcp.example.com');
-    });
+    const loadGcpConfigSpy = vi.spyOn(gcpConfigModule, 'loadGcpConfig').mockResolvedValue(mockConfig as never);
+    const config = await loadConfig('gcp:my-project');
+    expect(config.baseUrl).toStrictEqual('http://gcp.example.com');
+    loadGcpConfigSpy.mockRestore();
   });
 
   test('Load Azure config', async () => {
     const mockConfig = { baseUrl: 'http://azure.example.com', database: {}, redis: {} };
-    jest.mock('../cloud/azure/config', () => ({
-      loadAzureConfig: jest.fn().mockResolvedValue(mockConfig),
-    }));
-
-    await jest.isolateModulesAsync(async () => {
-      const { loadConfig: freshLoadConfig } = await import('./loader');
-      const config = await freshLoadConfig('azure:my-vault');
-      expect(config.baseUrl).toStrictEqual('http://azure.example.com');
-    });
+    const loadAzureConfigSpy = vi.spyOn(azureConfigModule, 'loadAzureConfig').mockResolvedValue(mockConfig as never);
+    const config = await loadConfig('azure:my-vault');
+    expect(config.baseUrl).toStrictEqual('http://azure.example.com');
+    loadAzureConfigSpy.mockRestore();
   });
 
   test('Env config workers prefix', async () => {
@@ -343,62 +389,6 @@ describe('Config', () => {
     const config = await loadConfig('env');
     expect(config.workers).toBeDefined();
     expect(config.workers?.bullmq).toStrictEqual({ subscription: { concurrency: 50 } });
-  });
-
-  test('Env config dataWarehouse prefix', async () => {
-    // given
-    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_ENABLED', 'true');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_CRON', '0 * * * *');
-    setEnv('MEDPLUM_AWS_REGION', 'us-west-2');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_AWS_S3_TABLE_ARN', 'arn:aws:s3tables:us-east-1:123456789012:bucket/test');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_DESTINATION', 's3tables');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_NAMESPACE', 'test');
-
-    // when
-    const config = await loadConfig('env');
-
-    // then
-    expect(config.dataWarehouse).toBeDefined();
-    expect(config.dataWarehouse?.enabled).toBe(true);
-    expect(config.dataWarehouse?.cron).toStrictEqual('0 * * * *');
-    expect(config.awsRegion).toStrictEqual('us-west-2');
-    expect(config.dataWarehouse?.awsS3TableArn).toStrictEqual('arn:aws:s3tables:us-east-1:123456789012:bucket/test');
-    expect(config.dataWarehouse?.destination).toStrictEqual('s3tables');
-    expect(config.dataWarehouse?.namespace).toStrictEqual('test');
-  });
-
-  test('loadConfig succeeds when dataWarehouse is enabled but configuration is incomplete', async () => {
-    // given
-    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_ENABLED', 'true');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_CRON', '0 * * * *');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_DESTINATION', 's3tables');
-
-    // when
-    const config = await loadConfig('env');
-
-    // then
-    expect(config.dataWarehouse?.enabled).toBe(true);
-    expect(config.dataWarehouse?.destination).toStrictEqual('s3tables');
-    expect(config.dataWarehouse?.awsS3TableArn).toBeUndefined();
-  });
-
-  test('Env config dataWarehouse local destination fields', async () => {
-    // given
-    setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_ENABLED', 'true');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_CRON', '0 * * * *');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_DESTINATION', 'local');
-    setEnv('MEDPLUM_DATA_WAREHOUSE_LOCAL_BASE_PATH', '/tmp/warehouse');
-
-    // when
-    const config = await loadConfig('env');
-
-    // then
-    expect(config.dataWarehouse).toBeDefined();
-    expect(config.dataWarehouse?.destination).toStrictEqual('local');
-    expect(config.dataWarehouse?.localBasePath).toStrictEqual('/tmp/warehouse');
   });
 
   test('Multi-source: file then env overlay', async () => {
@@ -431,6 +421,103 @@ describe('Config', () => {
     expect(config.baseUrl).toBeDefined();
   });
 
+  describe('Shards', () => {
+    const database = { host: 'localhost', dbname: 'medplum_shard_x' };
+    let dir: string;
+    let overlayCount = 0;
+
+    beforeAll(() => {
+      dir = mkdtempSync(join(tmpdir(), 'medplum-config-'));
+    });
+
+    afterAll(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    function writeOverlay(overlay: object): string {
+      const overlayPath = join(dir, `overlay-${overlayCount++}.json`);
+      writeFileSync(overlayPath, JSON.stringify(overlay));
+      return overlayPath;
+    }
+
+    test('Rejects more than one default shard', async () => {
+      const overlayPath = writeOverlay({ shards: { 'shard-2': { isDefaultShard: true, database } } });
+      await expect(
+        loadConfig(`file:medplum.config.json,file:medplum-sharded.config.json,file:${overlayPath}`)
+      ).rejects.toThrow('Only one shard can set isDefaultShard: shard-1, shard-2');
+    });
+
+    test.each([GLOBAL_SHARD_ID, PLACEHOLDER_SHARD_ID, TODO_SHARD_ID])(
+      'Rejects reserved shard ID %s',
+      async (shardId) => {
+        const overlayPath = writeOverlay({ shards: { [shardId]: { database } } });
+        await expect(loadConfig(`file:medplum.config.json,file:${overlayPath}`)).rejects.toThrow(
+          `Cannot use reserved shard ID ${shardId}`
+        );
+      }
+    );
+
+    test.each(['Shard-1', '1', 'shard_1', 'shard.1', '-shard', '__proto__', 'constructor', 'prototype'])(
+      'Rejects malformed shard ID "%s"',
+      async (shardId) => {
+        const overlayPath = writeOverlay({ shards: { [shardId]: { database } } });
+        await expect(loadConfig(`file:medplum.config.json,file:${overlayPath}`)).rejects.toThrow(
+          `Invalid shard ID "${shardId}"`
+        );
+      }
+    );
+
+    test.each<[string, unknown, string]>([
+      ['shards is not an object', 'shard-x', 'Invalid shards config: expected an object keyed by shard ID'],
+      ['shard is not an object', { 'shard-x': 'nope' }, 'shard shard-x: expected an object'],
+      [
+        'isDefaultShard is a string',
+        { 'shard-x': { isDefaultShard: 'false', database } },
+        'shard shard-x: isDefaultShard must be a boolean',
+      ],
+      ['database is missing', { 'shard-x': {} }, 'shard shard-x: database must be an object'],
+      [
+        'dbname is missing',
+        { 'shard-x': { database: { host: 'h' } } },
+        'shard shard-x: database.dbname must be a string',
+      ],
+      [
+        'port is a string',
+        { 'shard-x': { database: { ...database, port: '5432' } } },
+        'shard shard-x: database.port must be a number',
+      ],
+      [
+        'readonlyDatabase is incomplete',
+        { 'shard-x': { database, readonlyDatabase: { host: 'h' } } },
+        'shard shard-x: readonlyDatabase.dbname must be a string',
+      ],
+    ])('Rejects config when %s', async (_label, shards, message) => {
+      const overlayPath = writeOverlay({ shards });
+      await expect(loadConfig(`file:medplum.config.json,file:${overlayPath}`)).rejects.toThrow(message);
+    });
+
+    test('Rejects unsafe keys in overlay files', async () => {
+      const overlayPath = writeOverlay({ database: { ['__proto__']: { host: 'evil' } } });
+      await expect(loadConfig(`file:medplum.config.json,file:${overlayPath}`)).rejects.toThrow(
+        'Invalid config key: __proto__'
+      );
+    });
+
+    test('Loads shards from MEDPLUM_SHARDS', async () => {
+      setEnv('MEDPLUM_BASE_URL', 'http://localhost:3000');
+      setEnv(
+        'MEDPLUM_SHARDS',
+        JSON.stringify({ 'shard-1': { isDefaultShard: true, database: { ...database, port: 5433 } } })
+      );
+      const config = await loadConfig('env');
+      expect(config.shards?.['shard-1']).toStrictEqual({
+        id: 'shard-1',
+        isDefaultShard: true,
+        database: { ...database, port: 5433 },
+      });
+    });
+  });
+
   test('Multi-source: empty config name throws', async () => {
     await expect(loadConfig('')).rejects.toThrow('Empty config name');
   });
@@ -451,10 +538,17 @@ describe('Config', () => {
     expect(config.approvedSenderEmails).toStrictEqual('no-reply@example.com');
     expect(config.emailProvider).toStrictEqual('none');
     expect(config.logLevel).toStrictEqual('error');
+    expect(config.rateLimitsEnabled).toBe(true);
     expect(config.defaultRateLimit).toStrictEqual(-1);
     expect(config.defaultSuperAdminClientId).toBeDefined();
     expect(config.defaultSuperAdminClientSecret).toBeDefined();
-    expect(config.dataWarehouse?.enabled).not.toBe(true);
-    expect(config.dataWarehouse?.cron).toBeUndefined();
+  });
+
+  test('loadTestConfig with sharded points shards at test databases', async () => {
+    const config = await loadTestConfig({ sharded: true });
+    const shard = config.shards?.['shard-1'];
+    expect(shard?.database.dbname).toStrictEqual('medplum_test_shard_1');
+    expect(shard?.readonlyDatabase?.dbname).toStrictEqual('medplum_test_shard_1');
+    expect(shard?.readonlyDatabase?.username).toStrictEqual('medplum_test_readonly');
   });
 });

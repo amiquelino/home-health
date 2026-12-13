@@ -33,10 +33,11 @@ packages/graphiql/public/
 storybook-static/
 
 # Chromatic
-packages/react/build-storybook.log
+packages/storybook/build-storybook.log
 
-# Jest code coverage
+# Vitest code coverage
 coverage/
+.vitest-reports/
 
 # TypeScript incremental build
 tsconfig.tsbuildinfo
@@ -115,8 +116,13 @@ apps/web/e2e/.auth/
 .cursor/
 
 # Claude
-.claude/
+.claude/*
+!.claude/skills/
 CLAUDE.md
+AGENTS.md
+# Share root guidance while keeping local instructions in subdirectories ignored.
+!/AGENTS.md
+!/CLAUDE.md
 
 # 0x profiling data
 *.0x

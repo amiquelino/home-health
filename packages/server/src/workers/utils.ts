@@ -1,46 +1,30 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { getExtension, Operator } from '@medplum/core';
-import type { AsyncJob, Parameters, ProjectMembership, Reference, Subscription } from '@medplum/fhirtypes';
-import type { ConnectionOptions, Job, Queue, Worker } from 'bullmq';
-import { DelayedError } from 'bullmq';
+import { getExtension } from '@medplum/core';
+import type { AsyncJob, Parameters, Subscription } from '@medplum/fhirtypes';
+import type {
+  ConnectionOptions,
+  Job,
+  Processor,
+  Queue,
+  QueueOptions,
+  Worker,
+  WorkerListener,
+  WorkerOptions,
+} from 'bullmq';
+import { DelayedError, UnrecoverableError } from 'bullmq';
 import * as semver from 'semver';
-import type { MedplumBullmqConfig, MedplumServerConfig, WorkerName } from '../config/types';
+import type { MedplumBullmqConfig, WorkerName } from '../config/types';
+import type { ServerConfig } from '../config/utils';
+import type { AuthenticatedContextOptions } from '../context';
+import { RevokedAuthStateError, runInAuthenticatedContext } from '../context';
 import type { Repository } from '../fhir/repo';
-import { getGlobalSystemRepo } from '../fhir/repo';
 import { getLogger, globalLogger } from '../logger';
+import type { AuthState } from '../oauth/middleware';
+import { addToUpDownCounter, BASE_METRIC_OPTIONS, getQueueMetricName, incrementCounter } from '../otel/otel';
 import { reconnectOnError } from '../redis';
 import { getServerVersion } from '../util/version';
-
-/**
- *
- * @param projectId - The ID of the project to search in.
- * @param profile - The profile to find a project membership for.
- * @throws An error whenever there are multiple project memberships for the given user.
- * @returns A promise that resolves to a `ProjectMembership` or `undefined` if no `ProjectMembership` found.
- */
-export function findProjectMembership(
-  projectId: string,
-  profile: Reference
-): Promise<WithId<ProjectMembership> | undefined> {
-  const systemRepo = getGlobalSystemRepo();
-  return systemRepo.searchOne<ProjectMembership>({
-    resourceType: 'ProjectMembership',
-    filters: [
-      {
-        code: 'project',
-        operator: Operator.EQUALS,
-        value: `Project/${projectId}`,
-      },
-      {
-        code: 'profile',
-        operator: Operator.EQUALS,
-        value: profile.reference as string,
-      },
-    ],
-  });
-}
 
 export function isJobSuccessful(subscription: Subscription, status: number): boolean {
   const successCodes = getExtension(
@@ -123,7 +107,7 @@ export interface WorkerInitializerOptions {
 }
 
 export type WorkerInitializer = (
-  config: MedplumServerConfig,
+  config: ServerConfig,
   options?: WorkerInitializerOptions
 ) => { queue: Queue | undefined; worker: Worker | undefined; name: string };
 
@@ -131,68 +115,67 @@ export interface QueueRegistry {
   add(name: string, queue: Queue, worker: Worker | undefined): void;
   get<T>(name: string): Queue<T> | undefined;
   isClosing(name: string): boolean | undefined;
-  closeAll(): Promise<void>[];
+  runAll(): void;
+  closeAll(): Promise<void>;
 }
 
-type QueueEntry = { queue: Queue | undefined; worker: Worker | undefined; isClosing: boolean };
+type QueueEntry = { name: string; queue: Queue | undefined; worker: Worker | undefined; isClosing: boolean };
 
 // exported for testing only, use `queueRegistry` for non-test code
 export class DefaultQueueRegistry implements QueueRegistry {
-  private queueMap: Record<string, QueueEntry | undefined>;
+  private queues: QueueEntry[];
 
   constructor() {
-    this.queueMap = Object.create(null);
+    this.queues = [];
   }
 
   add(name: string, queue: Queue, worker: Worker | undefined): void {
-    if (this.queueMap[name]) {
+    if (this.queues.some((q) => q.name === name)) {
       throw new Error(`Queue ${name} already registered`);
     }
 
-    this.queueMap[name] = { queue, worker, isClosing: false };
+    this.queues.push({ name, queue, worker, isClosing: false });
 
     if (worker) {
       worker.on('closing', () => {
-        if (this.queueMap[name]) {
-          this.queueMap[name].isClosing = true;
+        const queue = this.queues.find((q) => q.name === name);
+        if (queue) {
+          queue.isClosing = true;
         }
       });
     }
   }
 
   get<T>(name: string): Queue<T> | undefined {
-    return this.queueMap[name]?.queue as Queue<T> | undefined;
+    return this.queues.find((q) => q.name === name)?.queue as Queue<T> | undefined;
   }
 
-  private async close(name: string): Promise<void> {
-    const entry = this.queueMap[name];
-    if (!entry) {
-      return;
+  runAll(): void {
+    for (const entry of this.queues) {
+      entry.worker?.run().catch((err) => globalLogger.error('Worker run failed', err));
     }
-
-    // Close worker first, so any jobs that need to finish can enqueue the next job before exiting
-    if (entry.worker) {
-      await entry.worker.close();
-      entry.worker = undefined;
-    }
-
-    if (entry.queue) {
-      await entry.queue.close();
-      entry.queue = undefined;
-    }
-
-    delete this.queueMap[name];
   }
 
-  closeAll(): Promise<void>[] {
-    const promises = Object.keys(this.queueMap).map(async (name) => {
-      return this.close(name);
-    });
-    return promises;
+  async closeAll(): Promise<void> {
+    // Close workers in reverse registration order
+    for (let i = this.queues.length - 1; i >= 0; i--) {
+      const entry = this.queues[i];
+      // Drain worker first, so any jobs that need to finish can enqueue the next job before exiting
+      if (entry.worker) {
+        await entry.worker.close();
+        entry.worker = undefined;
+      }
+
+      if (entry.queue) {
+        await entry.queue.close();
+        entry.queue = undefined;
+      }
+    }
+    this.queues = [];
   }
 
   isClosing(name: string): boolean | undefined {
-    return this.queueMap[name]?.isClosing;
+    return this.queues.find((q) => q.name === name)?.isClosing;
   }
 }
 
@@ -211,52 +194,175 @@ function getFinishedJobFieldsForLogging(job: Job): Record<string, string | numbe
     attemptsStarted: job.attemptsStarted,
   };
 }
+
+/** The worker events that {@link addVerboseQueueLogging} can log. */
+export type VerboseQueueEvent = 'active' | 'completed' | 'failed' | 'stalled' | 'error' | 'closing' | 'closed';
+
+const ALL_VERBOSE_QUEUE_EVENTS: readonly VerboseQueueEvent[] = [
+  'active',
+  'completed',
+  'failed',
+  'stalled',
+  'error',
+  'closing',
+  'closed',
+];
+
+/**
+ * Logs a worker's events at info level.
+ * @param queue - The queue the worker processes.
+ * @param worker - The worker whose events are logged.
+ * @param getJobDataLoggingFields - Extra fields to log from each job's data.
+ * @param events - The events to log; defaults to all. High-volume queues whose processor writes its
+ * own per-job summary line should omit `active` and `completed`.
+ */
 export function addVerboseQueueLogging<TDataType>(
   queue: Queue,
   worker: Worker,
-  getJobDataLoggingFields?: (job: Job<TDataType>) => Record<string, string | number | boolean | undefined>
+  getJobDataLoggingFields?: (job: Job<TDataType>) => Record<string, string | number | boolean | undefined>,
+  events: readonly VerboseQueueEvent[] = ALL_VERBOSE_QUEUE_EVENTS
 ): void {
-  worker.on('active', (job, prev) => {
-    globalLogger.info(`${queue.name} worker: active`, {
-      jobId: job.id,
-      attemptsMade: job.attemptsMade,
-      attemptsStarted: job.attemptsStarted,
-      ...getJobDataLoggingFields?.(job),
-      prev,
+  const listeners: { [E in VerboseQueueEvent]: WorkerListener<TDataType>[E] } = {
+    active: (job, prev) => {
+      globalLogger.info(`${queue.name} worker: active`, {
+        jobId: job.id,
+        attemptsMade: job.attemptsMade,
+        attemptsStarted: job.attemptsStarted,
+        ...getJobDataLoggingFields?.(job),
+        prev,
+      });
+    },
+    completed: (job, result, prev) => {
+      globalLogger.info(`${queue.name} worker: completed`, {
+        ...getFinishedJobFieldsForLogging(job),
+        ...getJobDataLoggingFields?.(job),
+        result,
+        prev,
+      });
+    },
+    closing: (message) => {
+      globalLogger.info(`${queue.name} worker: closing`, { message });
+    },
+    closed: () => {
+      globalLogger.info(`${queue.name} worker: closed`);
+    },
+    error: (failedReason) => {
+      globalLogger.info(`${queue.name} worker: error`, {
+        error: failedReason instanceof Error ? failedReason.message : String(failedReason),
+        stack: failedReason instanceof Error ? failedReason.stack : undefined,
+      });
+    },
+    failed: (job, error, prev) => {
+      globalLogger.info(`${queue.name} worker: failed`, {
+        ...(job && getFinishedJobFieldsForLogging(job)),
+        ...(job && getJobDataLoggingFields?.(job)),
+        prev,
+        error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      });
+    },
+    stalled: (jobId, prev) => {
+      globalLogger.info(`${queue.name} worker: stalled`, { jobId, prev });
+    },
+  };
+  for (const event of events) {
+    worker.on(event, listeners[event]);
+  }
+}
+
+/**
+ * Runs a job as the user who queued it, via {@link runInAuthenticatedContext}.
+ *
+ * A {@link RevokedAuthStateError} is rethrown as an `UnrecoverableError` so BullMQ fails the job
+ * without retrying; the original is kept as its `cause`, whose outcome `AsyncJobExecutor.failJob` records.
+ * @param authState - The auth state serialized into the job data.
+ * @param requestId - The request ID that queued the job, if any.
+ * @param traceId - The trace ID that queued the job, if any.
+ * @param options - Options for the authenticated context.
+ * @param fn - The job work.
+ * @returns The result of `fn`.
+ */
+export async function runJobInAuthenticatedContext<T>(
+  authState: Readonly<AuthState>,
+  requestId: string | undefined,
+  traceId: string | undefined,
+  options: AuthenticatedContextOptions | undefined,
+  fn: () => T
+): Promise<T> {
+  try {
+    return await runInAuthenticatedContext(authState, requestId, traceId, options, fn);
+  } catch (err) {
+    if (err instanceof RevokedAuthStateError) {
+      throw Object.assign(new UnrecoverableError(err.message), { cause: err });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Wraps a worker's job processor to report the queue's `inFlightJobs` and `jobsCompleted` metrics.
+ *
+ * Wrapping is necessary because the worker's `active`/`completed`/`failed` events cannot be used: they
+ * do not pair up. BullMQ suppresses `failed` for a job moved to delayed (see
+ * {@link moveToDelayedAndThrow}) and suppresses both terminal events once the connection is closing,
+ * either of which would strand the in-flight count above zero. The `finally` below runs on every exit
+ * path instead.
+ *
+ * A processor that throws counts as neither completed nor in flight, so a job re-queued as delayed is
+ * counted only by the attempt that eventually runs to the end. Both metrics cover a single host; see
+ * `QueueMetric` in `otel/otel.ts` for how they relate to the cluster-wide gauges.
+ * @param workerName - The worker whose jobs are tracked.
+ * @param processor - The worker's job processor.
+ * @returns The processor, wrapped to maintain the queue's job metrics.
+ */
+export function trackJobMetrics<TData, TResult, TName extends string>(
+  workerName: WorkerName,
+  processor: Processor<TData, TResult, TName>
+): Processor<TData, TResult, TName> {
+  const inFlightMetric = getQueueMetricName(workerName, 'inFlightJobs');
+  const completedMetric = getQueueMetricName(workerName, 'jobsCompleted');
+  // All three parameters stay declared and forwarded: BullMQ introspects `processor.length >= 3` to
+  // decide whether to supply an abort signal, so dropping the third would disable cancellation.
+  return async (job, token, signal) => {
+    addToUpDownCounter(inFlightMetric, 1, BASE_METRIC_OPTIONS);
+    try {
+      const result = await processor(job, token, signal);
+      incrementCounter(completedMetric, BASE_METRIC_OPTIONS);
+      return result;
+    } finally {
+      addToUpDownCounter(inFlightMetric, -1, BASE_METRIC_OPTIONS);
+    }
+  };
+}
+
+/**
+ * Applies the configured global concurrency limit to a queue.
+ *
+ * Global concurrency is a queue-level property persisted in Redis, so it must be set imperatively
+ * rather than through queue/worker constructor options. When `globalConcurrency` is configured, the
+ * limit is set; when it is omitted, any previously-set limit is removed so that clearing the config
+ * takes effect on the next startup.
+ *
+ * If the underlying Redis command fails, the error is allowed to propagate: it is unsafe to start
+ * the workers without the configured global concurrency applied, so the caller should let startup
+ * fail rather than run with the wrong limit.
+ * @deprecated `globalConcurrency` is deprecated in favor of `limiter`; remove in Medplum v6.
+ * @param queue - The queue to apply the limit to.
+ * @param config - The merged BullMQ config for the queue's worker, if any.
+ */
+export async function applyGlobalConcurrency(
+  queue: Queue,
+  config: Partial<MedplumBullmqConfig> | undefined
+): Promise<void> {
+  const globalConcurrency = config?.globalConcurrency;
+  if (globalConcurrency === undefined) {
+    await queue.removeGlobalConcurrency();
+  } else {
+    globalLogger.warn('bullmq.globalConcurrency is deprecated and will be removed in Medplum v6; use limiter instead', {
+      queueName: queue.name,
     });
-  });
-  worker.on('closing', async (message) => {
-    globalLogger.info(`${queue.name} worker: closing`, { message });
-  });
-  worker.on('closed', async () => {
-    globalLogger.info(`${queue.name} worker: closed`);
-  });
-  worker.on('completed', async (job, result, prev) => {
-    globalLogger.info(`${queue.name} worker: completed`, {
-      ...getFinishedJobFieldsForLogging(job),
-      ...getJobDataLoggingFields?.(job),
-      result,
-      prev,
-    });
-  });
-  worker.on('error', (failedReason) =>
-    globalLogger.info(`${queue.name} worker: error`, {
-      error: failedReason instanceof Error ? failedReason.message : String(failedReason),
-      stack: failedReason instanceof Error ? failedReason.stack : undefined,
-    })
-  );
-  worker.on('failed', (job, error, prev) =>
-    globalLogger.info(`${queue.name} worker: failed`, {
-      ...(job && getFinishedJobFieldsForLogging(job)),
-      ...(job && getJobDataLoggingFields?.(job)),
-      prev,
-      error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-    })
-  );
-  worker.on('stalled', (jobId, prev) => {
-    globalLogger.info(`${queue.name} worker: stalled`, { jobId, prev });
-  });
+    await queue.setGlobalConcurrency(globalConcurrency);
+  }
 }
 
 export async function moveToDelayedAndThrow(job: Job, reason: string): Promise<never> {
@@ -281,17 +387,68 @@ export async function moveToDelayedAndThrow(job: Job, reason: string): Promise<n
   throw new Error('Cannot delay Post-deploy migration job since job.token is not available');
 }
 
-export function getWorkerBullmqConfig(
-  config: MedplumServerConfig,
-  workerName: WorkerName
-): Partial<MedplumBullmqConfig> | undefined {
-  const perWorker = config.workers?.bullmq?.[workerName];
-  if (perWorker) {
-    return { ...config.bullmq, ...perWorker };
-  }
-  return config.bullmq;
+/**
+ * Merges the BullMQ server config for a worker, in increasing order of precedence: the global
+ * `bullmq` server config, worker-specific defaults from code, and the per-worker
+ * `workers.bullmq.<workerName>` server config.
+ * @param config - The server config.
+ * @param workerName - The worker to build the config for.
+ * @param workerDefaults - Worker-specific defaults that supersede the global `bullmq` server
+ * config (including the defaults added by `addDefaults`) but are overridden by the per-worker
+ * `workers.bullmq.<workerName>` server config.
+ * @returns The merged BullMQ config for the worker.
+ */
+export function getMedplumBullmqConfig(
+  config: ServerConfig,
+  workerName: WorkerName,
+  workerDefaults?: Partial<MedplumBullmqConfig>
+): Partial<MedplumBullmqConfig> {
+  return { ...config.bullmq, ...workerDefaults, ...config.workers?.bullmq?.[workerName] };
 }
 
-export function getBullmqRedisConnectionOptions(config: MedplumServerConfig): ConnectionOptions {
+/**
+ * Builds the effective `Worker` options by merging, in increasing order of precedence: the given
+ * default queue options (for the shared `connection`), the global `bullmq` server config,
+ * worker-specific defaults from code, and the per-worker `workers.bullmq.<workerName>` server
+ * config.
+ * @param config - The server config.
+ * @param workerName - The worker to build the config for.
+ * @param queueOptions - The queue options for this worker, typically returned by
+ * {@link defaultQueueOptions}
+ * @param workerDefaults - Worker-specific defaults that supersede the global `bullmq` server
+ * config (including the defaults added by `addDefaults`) but are overridden by the per-worker
+ * `workers.bullmq.<workerName>` server config.
+ * @returns The merged `Worker` options for the worker.
+ */
+export function getWorkerBullmqConfig(
+  config: ServerConfig,
+  workerName: WorkerName,
+  queueOptions: QueueOptions,
+  workerDefaults?: Partial<MedplumBullmqConfig>
+): WorkerOptions {
+  // `queueOptions.defaultJobOptions` field and potentially others is not a valid `WorkerOptions`
+  // property. It rides along as an inert excess key on the returned object (harmless, since `Worker`
+  // ignores unrecognized options)
+  return { ...queueOptions, ...getMedplumBullmqConfig(config, workerName, workerDefaults), autorun: false };
+}
+
+export function getBullmqRedisConnectionOptions(config: ServerConfig): ConnectionOptions {
   return { ...(config.backgroundJobsRedis ?? config.redis), reconnectOnError };
+}
+
+export function defaultQueueOptions(config: ServerConfig): QueueOptions {
+  return {
+    connection: getBullmqRedisConnectionOptions(config),
+    defaultJobOptions: {
+      attempts: 3,
+      backoff: {
+        type: 'exponential',
+        delay: 1000,
+      },
+    },
+  };
+}
+
+export class CancelledError extends Error {
+  name = 'CancelledError';
 }

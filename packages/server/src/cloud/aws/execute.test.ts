@@ -1,22 +1,30 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { InvokeCommand, LambdaClient, ListLayerVersionsCommand } from '@aws-sdk/client-lambda';
-import { ContentType } from '@medplum/core';
-import type { Bot } from '@medplum/fhirtypes';
+import {
+  InvokeCommand,
+  LambdaClient,
+  ListLayerVersionsCommand,
+  ResourceNotFoundException,
+} from '@aws-sdk/client-lambda';
+import type { WithId } from '@medplum/core';
+import { badRequest, ContentType } from '@medplum/core';
+import type { Bot, Project } from '@medplum/fhirtypes';
 import type { AwsClientStub } from 'aws-sdk-client-mock';
 import { mockClient } from 'aws-sdk-client-mock';
 import { randomUUID } from 'crypto';
 import express from 'express';
 import request from 'supertest';
+import { vi } from 'vitest';
 import { initApp, shutdownApp } from '../../app';
-import { getConfig, loadTestConfig } from '../../config/loader';
+import { loadTestConfig } from '../../config/loader';
 import { getBinaryStorage } from '../../storage/loader';
-import { initTestAuth } from '../../test.setup';
-import { getLambdaFunctionName } from './execute';
+import { createBotMembership, createTestProject } from '../../test.setup';
+import { getLambdaFunctionName, normalizeLambdaExecutionError } from './execute';
 
 const app = express();
 let accessToken: string;
-let bot: Bot;
+let project: WithId<Project>;
+let bot: WithId<Bot>;
 
 describe('Execute', () => {
   let mockLambdaClient: AwsClientStub<LambdaClient>;
@@ -52,7 +60,7 @@ describe('Execute', () => {
   beforeAll(async () => {
     const config = await loadTestConfig();
     await initApp(app, config);
-    accessToken = await initTestAuth();
+    ({ project, accessToken } = await createTestProject({ withAccessToken: true, membership: { admin: true } }));
 
     const res = await request(app)
       .post(`/fhir/R4/Bot`)
@@ -70,8 +78,9 @@ describe('Execute', () => {
           }
         `,
       });
-    expect(res.status).toBe(201);
-    bot = res.body as Bot;
+    expect(res).toHaveStatus(201);
+    bot = res.body as WithId<Bot>;
+    await createBotMembership(project, bot);
   });
 
   afterAll(async () => {
@@ -84,7 +93,7 @@ describe('Execute', () => {
       .set('Content-Type', ContentType.TEXT)
       .set('Authorization', 'Bearer ' + accessToken)
       .send('input');
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     expect(res.headers['content-type']).toBe('text/plain; charset=utf-8');
     expect(res.text).toStrictEqual('input');
   });
@@ -98,7 +107,7 @@ describe('Execute', () => {
         resourceType: 'Patient',
         name: [{ given: ['John'], family: ['Doe'] }],
       });
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     expect(res.headers['content-type']).toBe('application/fhir+json; charset=utf-8');
   });
 
@@ -110,13 +119,13 @@ describe('Execute', () => {
         resourceType: 'Patient',
         name: [{ given: ['John'], family: ['Doe'] }],
       });
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     expect(res.headers['content-type']).toBe('application/fhir+json; charset=utf-8');
   });
 
   test('Submit HL7', async () => {
     const binaryStorage = getBinaryStorage();
-    const writeFileSpy = jest.spyOn(binaryStorage, 'writeFile');
+    const writeFileSpy = vi.spyOn(binaryStorage, 'writeFile');
 
     const text =
       'MSH|^~\\&|Main_HIS|XYZ_HOSPITAL|iFW|ABC_Lab|20160915003015||ACK|9B38584D|P|2.6.1|\r' +
@@ -127,7 +136,7 @@ describe('Execute', () => {
       .set('Content-Type', ContentType.HL7_V2)
       .set('Authorization', 'Bearer ' + accessToken)
       .send(text);
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     expect(res.headers['content-type']).toBe('x-application/hl7-v2+er7; charset=utf-8');
     expect(writeFileSpy).toHaveBeenCalledTimes(1);
 
@@ -153,8 +162,9 @@ describe('Execute', () => {
         name: 'Test Bot',
         code: '',
       });
-    expect(res1.status).toBe(201);
-    const bot = res1.body as Bot;
+    expect(res1).toHaveStatus(201);
+    const bot = res1.body as WithId<Bot>;
+    await createBotMembership(project, bot);
 
     // Execute the bot
     const res2 = await request(app)
@@ -162,7 +172,7 @@ describe('Execute', () => {
       .set('Content-Type', ContentType.FHIR_JSON)
       .set('Authorization', 'Bearer ' + accessToken)
       .send({});
-    expect(res2.status).toBe(400);
+    expect(res2).toHaveStatus(400);
   });
 
   test('Unsupported runtime version', async () => {
@@ -175,8 +185,9 @@ describe('Execute', () => {
         name: 'Test Bot',
         runtimeVersion: 'unsupported',
       });
-    expect(res1.status).toBe(201);
-    const bot = res1.body as Bot;
+    expect(res1).toHaveStatus(201);
+    const bot = res1.body as WithId<Bot>;
+    await createBotMembership(project, bot);
 
     // Step 2: Publish the bot
     const res2 = await request(app)
@@ -191,7 +202,7 @@ describe('Execute', () => {
         }
         `,
       });
-    expect(res2.status).toBe(200);
+    expect(res2).toHaveStatus(200);
 
     // Step 3: Execute the bot
     const res3 = await request(app)
@@ -199,26 +210,11 @@ describe('Execute', () => {
       .set('Content-Type', ContentType.FHIR_JSON)
       .set('Authorization', 'Bearer ' + accessToken)
       .send({});
-    expect(res3.status).toBe(400);
+    expect(res3).toHaveStatus(400);
   });
 
-  test('Get function name', async () => {
-    const config = getConfig();
-    const normalBot: Bot = { resourceType: 'Bot', id: '123' };
-    const customBot: Bot = {
-      resourceType: 'Bot',
-      id: '456',
-      identifier: [{ system: 'https://medplum.com/bot-external-function-id', value: 'custom' }],
-    };
-
-    expect(getLambdaFunctionName(normalBot)).toStrictEqual('medplum-bot-lambda-123');
-    expect(getLambdaFunctionName(customBot)).toStrictEqual('medplum-bot-lambda-456');
-
-    // Temporarily enable custom bot support
-    config.botCustomFunctionsEnabled = true;
-    expect(getLambdaFunctionName(normalBot)).toStrictEqual('medplum-bot-lambda-123');
-    expect(getLambdaFunctionName(customBot)).toStrictEqual('custom');
-    config.botCustomFunctionsEnabled = false;
+  test('Get function name', () => {
+    expect(getLambdaFunctionName({ resourceType: 'Bot', id: '123' })).toStrictEqual('medplum-bot-lambda-123');
   });
 
   test('Execute by identifier', async () => {
@@ -227,8 +223,57 @@ describe('Execute', () => {
       .set('Content-Type', ContentType.TEXT)
       .set('Authorization', 'Bearer ' + accessToken)
       .send('input');
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     expect(res.headers['content-type']).toBe('text/plain; charset=utf-8');
     expect(res.text).toStrictEqual('input');
+  });
+
+  test('Returned non-OK OperationOutcome marks execution as failure', async () => {
+    const outcome = badRequest('Returned problem');
+    mockLambdaClient.on(InvokeCommand).callsFake(() => ({
+      LogResult: Buffer.from('END RequestId: 123').toString('base64'),
+      Payload: new TextEncoder().encode(JSON.stringify(outcome)),
+    }));
+
+    const res = await request(app)
+      .post(`/fhir/R4/Bot/${bot.id}/$execute`)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .send({});
+    expect(res).toHaveStatus(400);
+    expect(res.body).toMatchObject(outcome);
+  });
+
+  test('Execute bot that has not been deployed', async () => {
+    mockLambdaClient
+      .on(InvokeCommand)
+      .rejects(new ResourceNotFoundException({ $metadata: {}, message: 'Function not found' }));
+
+    const res = await request(app)
+      .post(`/fhir/R4/Bot/${bot.id}/$execute`)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .send({});
+    expect(res).toHaveStatus(400);
+    expect(res.body.issue[0].details.text).toStrictEqual(
+      'Bot "Test Bot" is not deployed. Deploy the bot with Bot/$deploy and try again.'
+    );
+  });
+});
+
+describe('normalizeLambdaExecutionError', () => {
+  test('Missing function falls back to the bot id when unnamed', () => {
+    expect(
+      normalizeLambdaExecutionError(new ResourceNotFoundException({ $metadata: {}, message: 'Function not found' }), {
+        resourceType: 'Bot',
+        id: 'abc',
+      })
+    ).toBe('Bot "abc" is not deployed. Deploy the bot with Bot/$deploy and try again.');
+  });
+
+  test('Other errors are passed through', () => {
+    expect(
+      normalizeLambdaExecutionError(new Error('Rate exceeded'), { resourceType: 'Bot', id: 'abc', name: 'My Bot' })
+    ).toBe('Rate exceeded');
   });
 });

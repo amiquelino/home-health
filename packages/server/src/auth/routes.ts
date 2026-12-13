@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { badRequest } from '@medplum/core';
-import type { OperationOutcome, Project } from '@medplum/fhirtypes';
 import { Router } from 'express';
 import { authenticateRequest } from '../oauth/middleware';
 import { changePasswordHandler, changePasswordValidator } from './changepassword';
 import { clientInfoHandler } from './clientinfo';
 import { exchangeHandler, exchangeValidator } from './exchange';
-import { externalCallbackHandler } from './external';
+import { externalCallbackHandler, externalStartHandler, externalStartValidator } from './external';
 import { googleHandler, googleValidator } from './google';
 import { loginHandler, loginValidator } from './login';
 import { meHandler } from './me';
@@ -23,13 +21,15 @@ import { revokeHandler, revokeValidator } from './revoke';
 import { scopeHandler, scopeValidator } from './scope';
 import { setPasswordHandler, setPasswordValidator } from './setpassword';
 import { statusHandler, statusValidator } from './status';
-import { validateRecaptcha } from './utils';
+import { projectRegistrationAllowed, validateRecaptcha } from './utils';
 import { verifyEmailHandler, verifyEmailValidator } from './verifyemail';
 
 export const authRouter = Router();
 authRouter.use('/mfa', mfaRouter);
 authRouter.post('/method', methodValidator, methodHandler);
+authRouter.post('/external/start', externalStartValidator, externalStartHandler);
 authRouter.get('/external', externalCallbackHandler);
+authRouter.get('/external/:clientId', externalCallbackHandler);
 authRouter.get('/me', authenticateRequest, meHandler);
 authRouter.post('/newuser', newUserValidator, validateRecaptcha(projectRegistrationAllowed), newUserHandler);
 authRouter.post('/newproject', newProjectValidator, newProjectHandler);
@@ -47,10 +47,3 @@ authRouter.post('/revoke', authenticateRequest, revokeValidator, revokeHandler);
 authRouter.post('/preauthorize', authenticateRequest, preAuthorizeValidator, preAuthorizeHandler);
 authRouter.get('/login/:login', statusValidator, statusHandler);
 authRouter.get('/clientinfo/:clientId', clientInfoHandler);
-
-function projectRegistrationAllowed(project: Project): OperationOutcome | undefined {
-  if (!project.defaultPatientAccessPolicy) {
-    return badRequest('Project does not allow open registration');
-  }
-  return undefined;
-}

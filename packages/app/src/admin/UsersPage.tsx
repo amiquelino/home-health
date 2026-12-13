@@ -20,6 +20,8 @@ export function UsersPage(): JSX.Element {
       <MemberTable
         profileTypeOptions={profileTypeOptions}
         fields={['user', 'profile', 'profile-type', 'accessPolicy', 'userConfiguration', 'active', 'admin']}
+        showMfaEnrollment
+        showSearch
         toolbarLeft={
           <Button
             component={MedplumLink}

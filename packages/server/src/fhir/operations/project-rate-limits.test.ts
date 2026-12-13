@@ -4,18 +4,16 @@ import { getReferenceString } from '@medplum/core';
 import type { Parameters, ProjectMembership } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import express from 'express';
-import { pwnedPassword } from 'hibp';
-import fetch from 'node-fetch';
 import request from 'supertest';
+import { vi } from 'vitest';
 import { initApp, shutdownApp } from '../../app';
 import type { RegisterResponse } from '../../auth/register';
 import { registerNew } from '../../auth/register';
 import { loadTestConfig } from '../../config/loader';
-import { addTestUser, setupPwnedPasswordMock, setupRecaptchaMock, withTestContext } from '../../test.setup';
+import { addTestUser, setupRecaptchaMock, withTestContext } from '../../test.setup';
+import { getUserFhirQuota } from '../fhirquota';
 
-jest.mock('hibp');
-jest.mock('node-fetch');
-
+const fetchMock = vi.spyOn(globalThis, 'fetch');
 const app = express();
 
 let admin: RegisterResponse;
@@ -53,10 +51,8 @@ describe('Project $rate-limits operation', () => {
   });
 
   beforeEach(() => {
-    (fetch as unknown as jest.Mock).mockClear();
-    (pwnedPassword as unknown as jest.Mock).mockClear();
-    setupPwnedPasswordMock(pwnedPassword as unknown as jest.Mock, 0);
-    setupRecaptchaMock(fetch as unknown as jest.Mock, true);
+    fetchMock.mockClear();
+    setupRecaptchaMock(true);
   });
 
   test('Returns only active consumers when no membershipId specified', async () => {
@@ -67,7 +63,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     expect(body.resourceType).toBe('Parameters');
 
@@ -100,7 +96,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${fresh.project.id}/$rate-limits`)
       .set('Authorization', `Bearer ${fresh.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     const membershipParams = getParametersByName(body, 'membership');
     // The $rate-limits call itself consumes quota (recordSearch), so the caller appears as an active consumer
@@ -112,7 +108,7 @@ describe('Project $rate-limits operation', () => {
       .get('/fhir/R4/ProjectMembership')
       .set('Authorization', `Bearer ${admin.accessToken}`)
       .set('X-Medplum', 'extended');
-    expect(membershipsRes.status).toBe(200);
+    expect(membershipsRes).toHaveStatus(200);
 
     const memberships = membershipsRes.body.entry.map((e: any) => e.resource) as ProjectMembership[];
     const targetId = memberships[0].id;
@@ -121,7 +117,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${targetId}`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     const membershipParams = getParametersByName(body, 'membership');
     expect(membershipParams).toHaveLength(1);
@@ -135,7 +131,7 @@ describe('Project $rate-limits operation', () => {
       .get('/fhir/R4/ProjectMembership')
       .set('Authorization', `Bearer ${admin.accessToken}`)
       .set('X-Medplum', 'extended');
-    expect(membershipsRes.status).toBe(200);
+    expect(membershipsRes).toHaveStatus(200);
 
     const memberships = membershipsRes.body.entry.map((e: any) => e.resource) as ProjectMembership[];
     const ids = memberships.slice(0, 2).map((m: ProjectMembership) => m.id);
@@ -144,7 +140,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${ids[0]}&membershipId=${ids[1]}`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     const membershipParams = getParametersByName(body, 'membership');
     expect(membershipParams).toHaveLength(2);
@@ -163,7 +159,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     expect(getParametersByName(body, 'project')).toHaveLength(1);
   });
@@ -175,7 +171,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits`)
       .set('Authorization', `Bearer ${nonAdmin.accessToken}`);
 
-    expect(res.status).toBe(403);
+    expect(res).toHaveStatus(403);
   });
 
   test('Returns badRequest when a membership ID cannot be read', async () => {
@@ -183,7 +179,7 @@ describe('Project $rate-limits operation', () => {
       .get('/fhir/R4/ProjectMembership')
       .set('Authorization', `Bearer ${admin.accessToken}`)
       .set('X-Medplum', 'extended');
-    expect(membershipsRes.status).toBe(200);
+    expect(membershipsRes).toHaveStatus(200);
     const validId = (membershipsRes.body.entry[0].resource as ProjectMembership).id;
 
     const missingId = randomUUID();
@@ -191,7 +187,7 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${validId}&membershipId=${missingId}`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
     expect(res.body.issue?.[0]?.details?.text).toContain(missingId);
     expect(res.body.issue?.[0]?.details?.text).toContain('1 memberships');
   });
@@ -241,12 +237,112 @@ describe('Project $rate-limits operation', () => {
       .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${memberMembership.id}`)
       .set('Authorization', `Bearer ${admin.accessToken}`);
 
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const body = res.body as Parameters;
     const membershipParams = getParametersByName(body, 'membership');
     expect(membershipParams).toHaveLength(1);
     expect(getPartValue(membershipParams[0], 'membershipId')).toBe(memberMembership.id);
     // No consumedPoints part for members with no activity
     expect(getPartValue(membershipParams[0], 'consumedPoints')).toBeUndefined();
+  });
+
+  test('Uses UserConfiguration fhirQuota for membership limit', async () => {
+    const member = await withTestContext(() => addTestUser(admin.project));
+
+    const userConfigRes = await request(app)
+      .post('/fhir/R4/UserConfiguration')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        resourceType: 'UserConfiguration',
+        option: [{ id: 'fhirQuota', valueInteger: 12345 }],
+      });
+    expect(userConfigRes.status).toBe(201);
+
+    const membershipsRes = await request(app)
+      .get('/fhir/R4/ProjectMembership')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .set('X-Medplum', 'extended');
+    const memberships = membershipsRes.body.entry.map((e: any) => e.resource) as ProjectMembership[];
+    const memberMembership = memberships.find(
+      (m: ProjectMembership) => m.profile?.reference === getReferenceString(member.profile)
+    );
+    expect(memberMembership).toBeDefined();
+    if (!memberMembership) {
+      throw new Error('Expected membership for added project member');
+    }
+
+    const updateRes = await request(app)
+      .put(`/fhir/R4/ProjectMembership/${memberMembership.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        ...memberMembership,
+        userConfiguration: { reference: `UserConfiguration/${userConfigRes.body.id}` },
+      });
+    expect(updateRes.status).toBe(200);
+
+    // Generate activity so quota fields are included in the response
+    await request(app).get('/fhir/R4/Patient').set('Authorization', `Bearer ${member.accessToken}`);
+
+    const res = await request(app)
+      .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${memberMembership.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`);
+
+    expect(res.status).toBe(200);
+    const body = res.body as Parameters;
+    const membershipParams = getParametersByName(body, 'membership');
+    expect(membershipParams).toHaveLength(1);
+    expect(getPartValue(membershipParams[0], 'membershipId')).toBe(memberMembership.id);
+    expect(getPartValue(membershipParams[0], 'limit')).toBe(12345);
+    expect(getPartValue(membershipParams[0], 'consumedPoints')).toBeDefined();
+  });
+
+  test('Only uses UserConfiguration from the project', async () => {
+    const member = await withTestContext(() => addTestUser(admin.project));
+    const other = await withTestContext(() =>
+      registerNew({
+        firstName: 'Other',
+        lastName: 'Admin',
+        projectName: 'Other Project',
+        email: `other${randomUUID()}@example.com`,
+        password: 'password!@#',
+      })
+    );
+
+    const otherConfigRes = await request(app)
+      .post('/fhir/R4/UserConfiguration')
+      .set('Authorization', `Bearer ${other.accessToken}`)
+      .send({
+        resourceType: 'UserConfiguration',
+        option: [{ id: 'fhirQuota', valueInteger: 7654321 }],
+      });
+    expect(otherConfigRes.status).toBe(201);
+
+    const membershipsRes = await request(app)
+      .get('/fhir/R4/ProjectMembership')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .set('X-Medplum', 'extended');
+    const memberships = membershipsRes.body.entry.map((e: any) => e.resource) as ProjectMembership[];
+    const memberMembership = memberships.find(
+      (m: ProjectMembership) => m.profile?.reference === getReferenceString(member.profile)
+    ) as ProjectMembership;
+
+    // Generate activity so quota fields are included in the response
+    await request(app).get('/fhir/R4/Patient').set('Authorization', `Bearer ${member.accessToken}`);
+
+    const updateRes = await request(app)
+      .put(`/fhir/R4/ProjectMembership/${memberMembership.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        ...memberMembership,
+        userConfiguration: { reference: `UserConfiguration/${otherConfigRes.body.id}` },
+      });
+    expect(updateRes.status).toBe(200);
+
+    const res = await request(app)
+      .get(`/fhir/R4/Project/${admin.project.id}/$rate-limits?membershipId=${memberMembership.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`);
+    expect(res.status).toBe(200);
+    const membershipParams = getParametersByName(res.body as Parameters, 'membership');
+    expect(getPartValue(membershipParams[0], 'limit')).toBe(getUserFhirQuota(admin.project));
   });
 });

@@ -3,15 +3,27 @@
 import type { ProfileResource, WithId } from '@medplum/core';
 import { badRequest, createReference, created } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import type { ClientApplication, Project, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
+import type {
+  AccessPolicy,
+  ClientApplication,
+  Project,
+  ProjectDefaultAccessPolicies,
+  ProjectMembership,
+  Reference,
+  User,
+} from '@medplum/fhirtypes';
 import { randomUUID } from 'node:crypto';
 import { createClient } from '../../admin/client';
+import { logUnverifiedEmailMatch } from '../../admin/invite';
 import { createUser } from '../../auth/newuser';
 import { createProfile, createProjectMembership } from '../../auth/utils';
 import { getConfig } from '../../config/loader';
-import { getAuthenticatedContext } from '../../context';
+import { requireSuperAdmin } from '../../context';
 import { getLogger } from '../../logger';
 import { getUserByEmailWithoutProject } from '../../oauth/utils';
+import type { DefaultAccessPolicyProfileType } from '../default-access-policies';
+import { DEFAULT_ACCESS_POLICIES } from '../default-access-policies';
+import type { SystemRepository } from '../repo';
 import { getShardSystemRepo } from '../repo';
 import { PLACEHOLDER_SHARD_ID } from '../sharding';
 import { makeOperationDefinition } from './definitions';
@@ -51,16 +63,17 @@ interface ProjectInitParameters {
  * @returns The FHIR response.
  */
 export async function projectInitHandler(req: FhirRequest): Promise<FhirResponse> {
-  const ctx = getAuthenticatedContext();
-  const login = ctx.login;
+  const { systemRepo } = requireSuperAdmin();
 
   const params = parseInputParameters<ProjectInitParameters>(projectInitOperation, req);
 
   let ownerRef: Reference | undefined;
+  let existingOwnerByEmail: WithId<User> | undefined;
   if (params.owner) {
     ownerRef = params.owner;
   } else if (params.ownerEmail) {
     let user = await getUserByEmailWithoutProject(params.ownerEmail);
+    existingOwnerByEmail = user;
     user ??= await createUser({
       email: params.ownerEmail,
       password: randomUUID(),
@@ -68,11 +81,9 @@ export async function projectInitHandler(req: FhirRequest): Promise<FhirResponse
       lastName: 'Admin',
     });
     ownerRef = createReference(user);
-  } else if (login.user.reference?.startsWith('User/')) {
-    ownerRef = login.user;
   }
 
-  const owner = ownerRef ? await ctx.systemRepo.readReference(ownerRef) : undefined;
+  const owner = ownerRef ? await systemRepo.readReference(ownerRef) : undefined;
   if (owner) {
     if (owner.resourceType !== 'User') {
       return [badRequest('Only Users are permitted to be the owner of a new Project')];
@@ -80,7 +91,10 @@ export async function projectInitHandler(req: FhirRequest): Promise<FhirResponse
       return [badRequest('Project owner must not belong to another Project')];
     }
   }
-  const { project } = await createProject(params.name, owner);
+  const { project, membership } = await createProject(params.name, owner);
+  if (existingOwnerByEmail && membership) {
+    logUnverifiedEmailMatch(existingOwnerByEmail, membership, 'project-init');
+  }
   return [created, buildOutputParameters(projectInitOperation, project)];
 }
 
@@ -122,36 +136,74 @@ export async function createProject(
   const config = getConfig();
 
   log.info('Project creation request received', { name: projectName });
-  const project = await systemRepo.createResource<Project>({
-    resourceType: 'Project',
-    name: projectName,
-    owner: admin ? createReference(admin) : undefined,
-    strictMode: true,
-    features: config.defaultProjectFeatures,
-    systemSetting: config.defaultProjectSystemSetting,
-  });
 
-  log.info('Project created', {
-    id: project.id,
-    name: projectName,
-  });
-  const client = await createClient(systemRepo, {
-    project,
-    name: project.name + ' Default Client',
-    description: 'Default client for ' + project.name,
-  });
+  return systemRepo.withTransaction(
+    async (txRepo) => {
+      // Pre-generate the project ID so the default access policies (which reference the project via
+      // meta.project) can be created first, then the Project can be created in a single write with its
+      // default policies already set.
+      const projectId = txRepo.generateId('Project');
 
-  if (admin) {
-    const profile = await createProfile(
-      systemRepo,
-      project,
-      'Practitioner',
-      admin.firstName,
-      admin.lastName,
-      admin.email
-    );
-    const membership = await createProjectMembership(systemRepo, admin, project, profile, { admin: true });
-    return { project, profile, membership, client };
+      const defaultAccessPolicies = await createDefaultAccessPolicies(txRepo, projectId);
+
+      const project = await txRepo.createResource<Project>(
+        {
+          resourceType: 'Project',
+          id: projectId,
+          name: projectName,
+          owner: admin ? createReference(admin) : undefined,
+          strictMode: true,
+          features: config.defaultProjectFeatures,
+          systemSetting: config.defaultProjectSystemSetting,
+          defaultAccessPolicies,
+        },
+        { assignedId: true }
+      );
+
+      log.info('Project created', {
+        id: project.id,
+        name: projectName,
+      });
+
+      const client = await createClient(txRepo, {
+        project,
+        name: project.name + ' Default Client',
+        description: 'Default client for ' + project.name,
+      });
+
+      if (admin) {
+        const profile = await createProfile(
+          txRepo,
+          project,
+          'Practitioner',
+          admin.firstName,
+          admin.lastName,
+          admin.email
+        );
+        const membership = await createProjectMembership(txRepo, admin, project, profile, { admin: true });
+        return { project, profile, membership, client };
+      }
+      return { project, client };
+    },
+    { resourceTypes: ['Project', 'AccessPolicy', 'ClientApplication', 'Practitioner', 'ProjectMembership'] }
+  );
+}
+
+async function createDefaultAccessPolicies(
+  systemRepo: SystemRepository,
+  projectId: string
+): Promise<ProjectDefaultAccessPolicies[]> {
+  const result: ProjectDefaultAccessPolicies[] = [];
+  for (const [profileType, buildAccessPolicy] of Object.entries(DEFAULT_ACCESS_POLICIES)) {
+    const accessPolicy = await systemRepo.createResource<AccessPolicy>({
+      ...buildAccessPolicy(),
+      resourceType: 'AccessPolicy',
+      meta: { project: projectId },
+    });
+    result.push({
+      profileType: profileType as DefaultAccessPolicyProfileType,
+      accessPolicy: createReference(accessPolicy),
+    });
   }
-  return { project, client };
+  return result;
 }

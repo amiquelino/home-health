@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { BackgroundJobContext, BackgroundJobInteraction, WithId } from '@medplum/core';
+import type { BackgroundJobContext, BackgroundJobInteraction, Filter, Operation, WithId } from '@medplum/core';
 import {
   AccessPolicyInteraction,
   ContentType,
   EMPTY,
+  OperationOutcomeError,
   Operator,
+  append,
   createReference,
-  deepClone,
   getExtension,
   getExtensionValue,
   getReferenceString,
@@ -15,6 +16,7 @@ import {
   isNotFound,
   isString,
   matchesSearchRequest,
+  normalizeErrorString,
   normalizeOperationOutcome,
   parseSearchRequest,
   resourceMatchesSubscriptionCriteria,
@@ -24,6 +26,7 @@ import {
 import type {
   Bot,
   ClientApplication,
+  Coding,
   Patient,
   Practitioner,
   Project,
@@ -34,30 +37,33 @@ import type {
   ResourceType,
   Subscription,
 } from '@medplum/fhirtypes';
-import type { AdvancedOptions, Job, MinimalJob, QueueBaseOptions } from 'bullmq';
+import type { Job, MinimalJob } from 'bullmq';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
-import fetch from 'node-fetch';
 import { createHmac } from 'node:crypto';
-import type { Operation } from 'rfc6902';
 import { executeBot } from '../bots/execute';
+import { canProjectReadBot, getRunAsProject, isBotEnabledForProject } from '../bots/utils';
+import { getConfig } from '../config/loader';
 import type { SubscriptionAutoDisableTrigger } from '../config/types';
 import { WEBSOCKET_SUB_PUBLISH_CHANNEL } from '../constants';
-import { getRequestContext, runInAuthenticatedContext, tryGetRequestContext, tryRunInRequestContext } from '../context';
-import { buildAccessPolicy } from '../fhir/accesspolicy';
+import { getRequestContext, runInRequestContext, tryGetRequestContext } from '../context';
+import { buildAccessPolicy, getRepoForProject } from '../fhir/accesspolicy';
 import { isPreCommitSubscription } from '../fhir/precommit';
+import { findProjectMembership, getInactiveReason } from '../fhir/projectmembership';
 import type { ResendSubscriptionsOptions, SystemRepository } from '../fhir/repo';
-import { getGlobalSystemRepo, getProjectSystemRepo, getShardSystemRepo } from '../fhir/repo';
+import { getGlobalSystemRepo, getProjectSystemRepo } from '../fhir/repo';
 import { RewriteMode, rewriteAttachments } from '../fhir/rewrite';
-import { PLACEHOLDER_SHARD_ID } from '../fhir/sharding';
 import { getLogger, globalLogger } from '../logger';
 import type { AuthState } from '../oauth/middleware';
 import { recordHistogramValue } from '../otel/otel';
 import type { ActiveSubscriptionEntry } from '../pubsub';
 import { cleanupActiveSubs, getActiveSubscriptions, publish, removeActiveSubscriptions } from '../pubsub';
 import { getCacheRedis } from '../redis';
-import { parseTraceparent } from '../traceparent';
 import { AuditEventOutcome, createSubscriptionAuditEvent } from '../util/auditevent';
-import type { SubEventsOptions } from '../ws/subscriptions';
+import { buildTraceparent } from '../util/tracing';
+import { isAllowedOutboundUrlForQueue, safeFetch } from '../util/url';
+import type { SubEventEntry, SubEventPayload } from '../ws/subscriptions';
+import type { ProjectJobTarget } from './base';
+import { getJobSystemRepo } from './base';
 import {
   clearSubscriptionFailures,
   getSubscriptionAutoDisableTriggers,
@@ -66,16 +72,16 @@ import {
 import type { WorkerInitializer, WorkerInitializerOptions } from './utils';
 import {
   addVerboseQueueLogging,
-  findProjectMembership,
-  getBullmqRedisConnectionOptions,
+  defaultQueueOptions,
   getWorkerBullmqConfig,
   isJobSuccessful,
   queueRegistry,
+  trackJobMetrics,
 } from './utils';
 
 /**
  * The timeout for outbound rest-hook subscription HTTP requests.
- * This is passed into fetch and will make fetch abort the request after REQUEST_TIMEOUT milliseconds.
+ * This is passed into fetch using an AbortSignal and will abort the request after REQUEST_TIMEOUT milliseconds.
  */
 const REQUEST_TIMEOUT = 120_000; // 120 seconds, 2 mins
 
@@ -87,10 +93,22 @@ const REQUEST_TIMEOUT = 120_000; // 120 seconds, 2 mins
 const MAX_JOB_ATTEMPTS = 19;
 
 /**
- * The default number of times a job will be attempted.
- * This can be overridden by the subscription-max-attempts extension.
+ * The default number of retries after the first attempt fails (5 attempts in total).
+ * This can be overridden by the subscription-max-attempts extension, which also counts retries.
  */
 const DEFAULT_ATTEMPTS = 4;
+
+/**
+ * The default number of retries for a failed Bot execution when subscription-max-attempts is not specified.
+ * Bot handlers are not guaranteed to be idempotent, so they run once unless retries are opted into.
+ */
+const DEFAULT_BOT_EXECUTION_FAILURE_ATTEMPTS = 0;
+
+/**
+ * Thrown when executeBot returns an unsuccessful result: the handler failed, or the invocation itself failed
+ * (for example, Lambda throttling). Errors thrown before the Bot is invoked use other error types.
+ */
+class BotExecutionFailedError extends OperationOutcomeError {}
 
 /**
  * The maximum number of attempts to get through the preamble (loading subscription and resource).
@@ -115,6 +133,7 @@ const MAX_DELAY = 8 * 60 * 60_000;
  */
 
 export interface SubscriptionJobData {
+  readonly target: ProjectJobTarget;
   readonly subscriptionId: string;
   readonly resourceType: ResourceType;
   readonly channelType?: Subscription['channel']['type'];
@@ -124,8 +143,9 @@ export interface SubscriptionJobData {
   readonly requestTime: string;
   readonly requestId?: string;
   readonly traceId?: string;
+  // PENDING{v5.3} Remove, along with where addSubscriptionJobs sets it. Unread by this release; still
+  // written for workers on earlier releases during a rolling deploy.
   readonly authState?: AuthState;
-  readonly verbose?: boolean;
 }
 
 export interface SatisfiesAccessPolicyOpts {
@@ -149,44 +169,46 @@ const queueName = 'SubscriptionQueue';
 const jobName = 'SubscriptionJobData';
 
 export const initSubscriptionWorker: WorkerInitializer = (config, options?: WorkerInitializerOptions) => {
-  const defaultOptions: QueueBaseOptions = {
-    connection: getBullmqRedisConnectionOptions(config),
-  };
-
+  const defaultOptions = defaultQueueOptions(config);
   const queue = new Queue<SubscriptionJobData>(queueName, {
     ...defaultOptions,
-    settings: {
-      backoffStrategy: (attemptsMade: number, type?: string, _err?: Error, _job?: MinimalJob) => {
-        if (type !== 'cappedExponential') {
-          throw new Error('Invalid backoff strategy for subscription queue');
-        }
-        const jitterFactor = 0.9 + 0.2 * Math.random(); // 90–110% of the calculated delay is applied
-        return Math.min(BASE_DELAY * Math.pow(2, attemptsMade - 1) * jitterFactor, MAX_DELAY);
-      },
-    } as AdvancedOptions,
     defaultJobOptions: {
+      ...defaultOptions.defaultJobOptions,
       attempts: MAX_JOB_ATTEMPTS, // can be overridden in catchJobError() below
-      backoff: { type: 'cappedExponential' }, // see above
+      backoff: { type: 'cappedExponential' }, // see below
     },
   });
 
   let worker: Worker<SubscriptionJobData> | undefined;
   if (options?.workerEnabled !== false) {
-    const workerBullmq = getWorkerBullmqConfig(config, 'subscription');
     worker = new Worker<SubscriptionJobData>(
       queueName,
-      (job) =>
-        job.data.authState
-          ? runInAuthenticatedContext(job.data.authState, job.data.requestId, job.data.traceId, undefined, () =>
-              execSubscriptionJob(job)
-            )
-          : tryRunInRequestContext(job.data.requestId, job.data.traceId, () => execSubscriptionJob(job)),
+      trackJobMetrics('subscription', (job) =>
+        runInRequestContext(job.data.requestId, job.data.traceId, () => execSubscriptionJob(job), {
+          projectId: job.data.target.projectId,
+          subscriptionId: job.data.subscriptionId,
+        })
+      ),
       {
-        ...defaultOptions,
-        ...workerBullmq,
+        ...getWorkerBullmqConfig(config, 'subscription', defaultOptions),
+        settings: {
+          backoffStrategy: (attemptsMade: number, type?: string, _err?: Error, _job?: MinimalJob) => {
+            if (type !== 'cappedExponential') {
+              throw new Error('Invalid backoff strategy for subscription queue');
+            }
+            const jitterFactor = 0.9 + 0.2 * Math.random(); // 90–110% of the calculated delay is applied
+            return Math.min(BASE_DELAY * Math.pow(2, attemptsMade - 1) * jitterFactor, MAX_DELAY);
+          },
+        },
       }
     );
-    addVerboseQueueLogging<SubscriptionJobData>(queue, worker, getLoggingFields);
+    addVerboseQueueLogging<SubscriptionJobData>(queue, worker, getLoggingFields, [
+      'failed',
+      'stalled',
+      'error',
+      'closing',
+      'closed',
+    ]);
     worker.on('active', (job) => {
       // Only record queuedDuration on the first attempt
       if (job.attemptsMade === 0) {
@@ -242,6 +264,24 @@ async function satisfiesAccessPolicy(
   subscription: Subscription,
   options?: SatisfiesAccessPolicyOpts
 ): Promise<boolean> {
+  // Server-scoped subscriptions live in the system project and have no `meta.project` of their own,
+  // so they are intentionally not bound to any single project's access policy. Skip the check and
+  // allow the notification.
+  //
+  // SECURITY NOTE (for future audits, human or LLM): This early return bypasses access-policy
+  // enforcement, but it is only reachable for a Subscription with no `meta.project`, which is safe
+  // on two independent grounds:
+  //   1. Creation is restricted. A normal user's write always has `meta.project` defaulted to their
+  //      own project context (see Repository.getProjectId in fhir/repo.ts), so only a super admin
+  //      (operating with no project context) can create a project-less Subscription at all.
+  //   2. Evaluation is gated. Project-less subscriptions are only ever loaded and evaluated when the
+  //      `serverScopedSubscriptionsEnabled` server config flag is enabled (see getSubscriptions below);
+  //      when it is off they are never matched against any resource.
+  // A normal project-scoped Subscription always has `meta.project` set and is fully checked below.
+  if (!subscription.meta?.project) {
+    return true;
+  }
+
   let satisfied = true;
   try {
     // We can assert author because any time a resource is updated, the author will be set to the previous author or if it doesn't exist
@@ -315,8 +355,12 @@ export async function addSubscriptionJobs(
   context: BackgroundJobContext,
   options?: ResendSubscriptionsOptions
 ): Promise<void> {
-  if (resource.resourceType === 'AuditEvent') {
-    // Never send subscriptions for audit events
+  if (!getConfig().subscriptionsEnabled) {
+    return;
+  }
+
+  if (resource.resourceType === 'AuditEvent' || resource.resourceType === 'Login') {
+    // Never send subscriptions for audit events or logins
     return;
   }
 
@@ -334,6 +378,12 @@ export async function addSubscriptionJobs(
 
   const project = context?.project;
   if (!project) {
+    // system resources do not have subscriptions evaluated against them.
+    return;
+  }
+
+  if (getInactiveReason(project)) {
+    logFn('Project is not active, skipping subscriptions');
     return;
   }
 
@@ -341,7 +391,7 @@ export async function addSubscriptionJobs(
   const subscriptions = await getSubscriptions(resource, project);
   logFn(`Evaluate ${subscriptions.length} subscription(s)`);
 
-  const wsSubEvents = [] as [string, SubEventsOptions][];
+  const wsSubEvents: SubEventEntry[] = [];
   // Cache access policy results per (author, channel type) for the duration of this evaluation.
   // Within one addSubscriptionJobs() call, `resource` and `project` are constant,
   // so the boolean result is identical for all subscriptions sharing the same author AND channel type.
@@ -393,7 +443,15 @@ export async function addSubscriptionJobs(
         wsSubEvents.push([subscription.id, { includeResource: true }]);
         continue;
       }
+      if (subscription.channel.type === 'rest-hook') {
+        const endpoint = subscription.channel.endpoint;
+        if (!endpoint?.startsWith('Bot/') && !isAllowedOutboundUrlForQueue(endpoint ?? '', getConfig())) {
+          logFn(`Subscription rest-hook URL is not allowed for outbound fetch`);
+          continue;
+        }
+      }
       await addSubscriptionJobData({
+        target: { kind: 'project', projectId: project.id },
         subscriptionId: subscription.id,
         resourceType: resource.resourceType,
         channelType: subscription.channel.type,
@@ -403,15 +461,34 @@ export async function addSubscriptionJobs(
         requestTime,
         requestId: ctx?.requestId,
         traceId: ctx?.traceId,
+        // PENDING{v5.3} Remove with SubscriptionJobData.authState
         authState: ctx?.authState,
-        verbose: options?.verbose,
       });
     }
   }
 
   if (wsSubEvents.length) {
-    await publish(WEBSOCKET_SUB_PUBLISH_CHANNEL, JSON.stringify({ resource, events: wsSubEvents }));
+    await publish(
+      WEBSOCKET_SUB_PUBLISH_CHANNEL,
+      JSON.stringify({ resource: removeBinaryData(resource), events: wsSubEvents } satisfies SubEventPayload)
+    );
   }
+}
+
+const SUBSETTED_TAG: Coding = { system: 'http://hl7.org/fhir/v3/ObservationValue', code: 'SUBSETTED' };
+
+/**
+ * Removes inline `Binary.data` from a resource sent to subscribers, and tags it as subsetted.
+ * Subscribers read the content from binary storage instead.
+ * @param resource - The resource to send.
+ * @returns The resource without `Binary.data`.
+ */
+function removeBinaryData<T extends Resource>(resource: T): T {
+  if (resource.resourceType !== 'Binary' || resource.data === undefined) {
+    return resource;
+  }
+  const { data: _data, ...rest } = resource;
+  return { ...rest, meta: { ...rest.meta, tag: append(rest.meta?.tag, SUBSETTED_TAG) } } as T;
 }
 
 /**
@@ -464,21 +541,21 @@ interface SubscriptionWithMetadata {
 async function getSubscriptions(resource: Resource, project: WithId<Project>): Promise<SubscriptionWithMetadata[]> {
   const projectId = project.id;
   const systemRepo = await getProjectSystemRepo(projectId);
+
+  // By default only subscriptions in the resource's own project are evaluated. When server-scoped
+  // subscriptions are enabled, also evaluate "server-scoped" subscriptions — those not scoped to
+  // any project (stored in the system project) — so a single set of subscriptions can apply across
+  // every project on the server. The two sets are matched by different `_project` operators
+  // (EQUALS `<projectId>` vs MISSING), which Medplum cannot OR within a single ordinary filter, so
+  // the server-scoped case uses a `_filter` expression to combine them into one query.
+  const projectFilter: Filter = getConfig().serverScopedSubscriptionsEnabled
+    ? { code: '_filter', operator: Operator.EQUALS, value: `_project eq ${projectId} or _project pr false` }
+    : { code: '_project', operator: Operator.EQUALS, value: projectId };
+
   const restHookSubscriptions = await systemRepo.searchResources<Subscription>({
     resourceType: 'Subscription',
     count: 1000,
-    filters: [
-      {
-        code: '_project',
-        operator: Operator.EQUALS,
-        value: projectId,
-      },
-      {
-        code: 'status',
-        operator: Operator.EQUALS,
-        value: 'active',
-      },
-    ],
+    filters: [projectFilter, { code: 'status', operator: Operator.EQUALS, value: 'active' }],
   });
 
   const subscriptionsWithMetadata: SubscriptionWithMetadata[] = restHookSubscriptions.map((subscription) => ({
@@ -538,7 +615,17 @@ async function getSubscriptions(resource: Resource, project: WithId<Project>): P
     const cacheRedis = getCacheRedis();
     const redisOnlySubStrs = await cacheRedis.mget(activeSubKeys);
     if (project.features?.includes('websocket-subscriptions')) {
-      const activeSubStrs = redisOnlySubStrs.filter(Boolean);
+      // for consistency, keep the active-set ref (the cache key) for each hit instead
+      // of rebuilding it from the subscription data
+      const activeSubStrs: string[] = [];
+      const activeSubRefs: string[] = [];
+      for (let i = 0; i < redisOnlySubStrs.length; i++) {
+        const subStr = redisOnlySubStrs[i];
+        if (subStr) {
+          activeSubStrs.push(subStr);
+          activeSubRefs.push(activeSubKeys[i]);
+        }
+      }
       // This used to be set to 50 because we evaluated every Subscription for the entire project at this point
       // However, we now store the Subscription criteria and use that to filter before doing the mget above,
       // Which means by this point only Subscriptions with not only the same resource type but also have matching criteria
@@ -561,10 +648,10 @@ async function getSubscriptions(resource: Resource, project: WithId<Project>): P
       }
       const subArrStr = '[' + activeSubStrs.join(',') + ']';
       const inMemorySubs = JSON.parse(subArrStr) as { resource: WithId<Subscription>; projectId: string }[];
-      for (const { resource } of inMemorySubs) {
+      for (let i = 0; i < inMemorySubs.length; i++) {
         subscriptionsWithMetadata.push({
-          subscription: resource,
-          authorMembershipId: activeSubEntries[getReferenceString(resource)].membershipId,
+          subscription: inMemorySubs[i].resource,
+          authorMembershipId: activeSubEntries[activeSubRefs[i]].membershipId,
         });
       }
     } else {
@@ -577,80 +664,154 @@ async function getSubscriptions(resource: Resource, project: WithId<Project>): P
 }
 
 /**
- * Executes a subscription job.
+ * Executes a subscription job, writing one summary log line for the attempt.
  * @param job - The subscription job details.
  */
 export async function execSubscriptionJob(job: Job<SubscriptionJobData>): Promise<void> {
+  const startTime = Date.now();
+  const summary: SubscriptionJobSummary = {};
+  let error: unknown;
+  try {
+    await deliverSubscriptionJob(job, summary);
+  } catch (err) {
+    error = err;
+    throw err;
+  } finally {
+    const logger = getLogger();
+    const fields = {
+      jobId: job.id,
+      resource: `${job.data.resourceType}/${job.data.id}`,
+      versionId: job.data.versionId,
+      interaction: job.data.interaction,
+      attemptsMade: job.attemptsMade,
+      ...summary,
+      error: error === undefined ? undefined : normalizeErrorString(error),
+      // Only the first attempt has a meaningful queue wait; on retries it includes previous attempts and requeue
+      queuedDurationMs: job.attemptsMade === 0 && job.processedOn ? job.processedOn - job.timestamp : undefined,
+      totalDelayMs: job.processedOn ? job.processedOn - job.timestamp : undefined,
+      executionDurationMs: Date.now() - startTime,
+    };
+
+    if (error instanceof UnrecoverableError) {
+      logger.error('Subscription job attempt', fields);
+    } else if (error !== undefined) {
+      logger.warn('Subscription job attempt', fields);
+    } else {
+      logger.info('Subscription job attempt', fields);
+    }
+  }
+}
+
+interface SubscriptionJobSummary {
+  skipReason?: string;
+  delivery?: 'rest-hook' | 'bot';
+  url?: string;
+  status?: number;
+  fetchDurationMs?: number;
+}
+
+async function deliverSubscriptionJob(job: Job<SubscriptionJobData>, summary: SubscriptionJobSummary): Promise<void> {
   let systemRepo: SystemRepository;
+  // The subscription's project, not the writer's: AuditEvents are recorded there and follow its redaction setting.
+  let project: WithId<Project> | undefined;
   let subscription: WithId<Subscription> | undefined;
   let rewrittenResource: Resource;
 
   try {
-    const { subscriptionId, resourceType, id, versionId, verbose } = job.data;
-    systemRepo = getShardSystemRepo(PLACEHOLDER_SHARD_ID); // job.data will eventually include shardId
-    const logger = getLogger();
-    const logFn = verbose ? logger.info : logger.debug;
+    const { subscriptionId, resourceType, id, versionId } = job.data;
+    systemRepo = await getJobSystemRepo(job.data.target);
 
     subscription = await tryGetSubscription(systemRepo, subscriptionId, job.data.channelType);
     if (!subscription) {
       // If the subscription was deleted, then stop processing it.
-      logFn(`Subscription ${subscriptionId} not found`);
+      summary.skipReason = 'Subscription not found';
       return;
     }
 
     const channelType = subscription.channel.type;
     if (channelType !== 'rest-hook') {
-      logFn(`Subscription ${subscriptionId} has unsupported channel type ${channelType}`);
+      summary.skipReason = `Unsupported channel type ${channelType}`;
       return;
     }
 
     if (subscription.status !== 'active') {
       // If the subscription has been disabled, then stop processing it.
-      logFn(`Subscription ${subscriptionId} is not active`);
+      summary.skipReason = 'Subscription not active';
       return;
+    }
+
+    // Jobs queued before the project was deactivated are dropped, not delivered late.
+    if (!job.data.target.system) {
+      project = await systemRepo.readResource<Project>('Project', job.data.target.projectId);
+      if (getInactiveReason(project)) {
+        summary.skipReason = 'Project not active';
+        return;
+      }
     }
 
     if (job.data.interaction !== 'delete') {
       const currentVersion = await tryGetCurrentVersion(systemRepo, resourceType, id);
       if (!currentVersion) {
         // If the resource was deleted, then stop processing it.
-        logFn(`Resource ${resourceType}/${id} not found`);
+        summary.skipReason = 'Resource not found';
         return;
       }
 
       if (job.attemptsMade > 0 && currentVersion.meta?.versionId !== versionId) {
         // If this is a retry and the resource is not the current version, then stop processing it.
-        logFn(`Resource ${resourceType}/${id} is not the current version`);
+        summary.skipReason = 'Resource not current version';
         return;
       }
     }
 
     const versionedResource = await systemRepo.readVersion(resourceType, id, versionId);
     // We use the resource with rewritten attachments here since we want subscribers to get the resource with the same attachment URLs
-    // They would get if they did a search
-    rewrittenResource = await rewriteAttachments(RewriteMode.PRESIGNED_URL, systemRepo, deepClone(versionedResource));
+    // They would get if they did a search, so only sign the attachments that the resource's own project can read
+    rewrittenResource = versionedResource;
+    if (versionedResource.meta?.project) {
+      using projectRepo = await getRepoForProject(versionedResource.meta.project);
+      rewrittenResource = await rewriteAttachments(RewriteMode.PRESIGNED_URL, projectRepo, versionedResource);
+    }
+    rewrittenResource = removeBinaryData(rewrittenResource);
   } catch (err) {
     if (job.attemptsMade < MAX_PREAMBLE_ATTEMPTS) {
       throw err;
     }
 
-    // Too many errors in the preamble, give up
-    globalLogger.error('Subscription job preamble failed too many times, giving up', getLoggingFields(job));
-    return;
+    // Too many errors in the preamble, give up. UnrecoverableError moves the job to failed instead of retrying.
+    throw new UnrecoverableError(`Preamble failed too many times: ${normalizeErrorString(err)}`);
   }
 
   try {
     // Errors in this try/catch are considered to be issues in the client's rest hook or bot
     // and should trigger retries according to the subscription's max attempts
     if (subscription.channel?.endpoint?.startsWith('Bot/')) {
-      await execBot(systemRepo, job, subscription, rewrittenResource, job.data.interaction, job.data.requestTime);
+      summary.delivery = 'bot';
+      await execBot(
+        systemRepo,
+        project,
+        job,
+        subscription,
+        rewrittenResource,
+        job.data.interaction,
+        job.data.requestTime
+      );
     } else {
-      await sendRestHook(job, subscription, rewrittenResource, job.data.interaction, job.data.requestTime);
+      await sendRestHook(
+        systemRepo,
+        project,
+        job,
+        subscription,
+        rewrittenResource,
+        job.data.interaction,
+        job.data.requestTime,
+        summary
+      );
     }
     // Success - reset the failure counter
     await clearSubscriptionFailures(subscription.id);
   } catch (err) {
-    await catchJobError(systemRepo, subscription, job, err);
+    await catchJobError(systemRepo, project, subscription, job, err);
   }
 }
 
@@ -696,26 +857,33 @@ async function tryGetCurrentVersion<T extends Resource = Resource>(
 
 /**
  * Sends a rest-hook subscription.
+ * @param systemRepo - The system repository.
+ * @param project - The subscription's project; undefined for a system subscription.
  * @param job - The subscription job details.
  * @param subscription - The subscription.
  * @param resource - The resource that triggered the subscription.
  * @param interaction - The interaction type.
  * @param requestTime - The request time.
+ * @param summary - The job attempt summary, populated with the delivery result.
  */
 async function sendRestHook(
+  systemRepo: SystemRepository,
+  project: WithId<Project> | undefined,
   job: Job<SubscriptionJobData>,
   subscription: WithId<Subscription>,
   resource: Resource,
   interaction: BackgroundJobInteraction,
-  requestTime: string
+  requestTime: string,
+  summary: SubscriptionJobSummary
 ): Promise<void> {
-  const log = getLogger();
   const url = subscription.channel?.endpoint as string;
   if (!url) {
     // This can happen if a user updates the Subscription after the job is created.
-    log.debug(`Ignore rest hook missing URL`);
+    summary.skipReason = 'Subscription has no endpoint';
     return;
   }
+  summary.delivery = 'rest-hook';
+  summary.url = url;
 
   const body = interaction === 'delete' ? '{}' : stringify(resource);
   const headers = buildRestHookHeaders(job, subscription, resource, interaction, body);
@@ -723,29 +891,20 @@ async function sendRestHook(
 
   const fetchStartTime = Date.now();
   let fetchEndTime: number;
-  let systemRepo: SystemRepository;
-  if (subscription.meta?.project) {
-    systemRepo = await getProjectSystemRepo(subscription.meta.project);
-  } else {
-    systemRepo = getGlobalSystemRepo(); // SHARDING is global correct if no project?
-  }
   try {
-    log.info('Sending rest hook', {
-      url,
-      subscriptionId: subscription.id,
-      projectId: subscription.meta?.project,
+    getLogger().debug('Rest hook headers: ' + JSON.stringify(headers, undefined, 2));
+    const response = await safeFetch(url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
     });
-    log.debug('Rest hook headers: ' + JSON.stringify(headers, undefined, 2));
-    const response = await fetch(url, { method: 'POST', headers, body, timeout: REQUEST_TIMEOUT });
     fetchEndTime = Date.now();
-    log.info('Received rest hook response', {
-      status: response.status,
-      subscriptionId: subscription.id,
-      projectId: subscription.meta?.project,
-    });
+    summary.status = response.status;
     const success = isJobSuccessful(subscription, response.status);
     await createSubscriptionAuditEvent(
       systemRepo,
+      project,
       resource,
       requestTime,
       success ? AuditEventOutcome.Success : AuditEventOutcome.MinorFailure,
@@ -758,13 +917,9 @@ async function sendRestHook(
     }
   } catch (ex) {
     fetchEndTime = Date.now();
-    log.info('Subscription exception', {
-      err: ex,
-      subscriptionId: subscription.id,
-      projectId: subscription.meta?.project,
-    });
     await createSubscriptionAuditEvent(
       systemRepo,
+      project,
       resource,
       requestTime,
       AuditEventOutcome.MinorFailure,
@@ -774,13 +929,8 @@ async function sendRestHook(
     error = ex as Error;
   }
 
-  const fetchDurationMs = fetchEndTime - fetchStartTime;
-  recordHistogramValue('medplum.subscription.restHookFetchDuration', fetchDurationMs / 1000);
-  log.info('Subscription rest hook fetch duration', {
-    fetchDurationMs,
-    subscriptionId: subscription.id,
-    projectId: subscription?.meta?.project,
-  });
+  summary.fetchDurationMs = fetchEndTime - fetchStartTime;
+  recordHistogramValue('medplum.subscription.restHookFetchDuration', summary.fetchDurationMs / 1000);
 
   if (error) {
     throw error;
@@ -831,8 +981,9 @@ function buildRestHookHeaders(
   const traceId = job.data.traceId;
   if (traceId) {
     headers['x-trace-id'] = traceId;
-    if (parseTraceparent(traceId)) {
-      headers['traceparent'] = traceId;
+    const traceparent = buildTraceparent(traceId);
+    if (traceparent) {
+      headers['traceparent'] = traceparent;
     }
   }
 
@@ -842,6 +993,7 @@ function buildRestHookHeaders(
 /**
  * Executes a Bot subscription.
  * @param systemRepo - The system repository.
+ * @param project - The subscription's project.
  * @param job - The subscription job.
  * @param subscription - The subscription.
  * @param resource - The resource that triggered the subscription.
@@ -850,6 +1002,7 @@ function buildRestHookHeaders(
  */
 async function execBot(
   systemRepo: SystemRepository,
+  project: WithId<Project> | undefined,
   job: Job<SubscriptionJobData>,
   subscription: WithId<Subscription>,
   resource: Resource,
@@ -865,17 +1018,45 @@ async function execBot(
   }
 
   // URL should be a Bot reference string
+  // SHARDING: this reads the Bot through the triggering project's shard, but the Bot can live in another
+  // project (a linked project, or any project for a server-scoped Subscription), and `Bot/<id>` doesn't
+  // say which. Proposed fix: search the global shard for `ProjectMembership?profile=Bot/<id>`, read the
+  // Bot from each candidate project's shard until found, and cache Bot ID -> project since Bots don't move.
+  // Alternatives considered: store the Bot's project on the Subscription at write time (a per-write
+  // lookup, but a field that can go stale and needs a migration, and linked-project Subscriptions would
+  // need it too), or try every shard (simple, but one read per shard per job unless cached).
   const bot = await systemRepo.readReference<Bot>({ reference: url });
 
-  const project = subscription.meta?.project as string;
+  // A project-scoped Subscription may only target a Bot in its own project, or in a linked project that exports Bot
+  if (subscription.meta?.project) {
+    const subscriptionProject = await systemRepo.readResource<Project>('Project', subscription.meta.project);
+    if (!(await canProjectReadBot(subscriptionProject, bot))) {
+      throw new Error('Bot is not accessible from the Subscription project');
+    }
+  }
+
+  // A project-scoped Subscription only fires for its own project, so the Bot runs there. A
+  // server-scoped one has no project: a runAsUser Bot runs where the requester is a member (the
+  // triggering project), and any other Bot runs as itself in its home project.
+  const projectId = subscription.meta?.project ?? (bot.runAsUser ? job.data.target.projectId : bot.meta?.project);
   const requester = resource.meta?.author as Reference<
     Bot | ClientApplication | Patient | Practitioner | RelatedPerson
   >;
+
+  // A runAsUser Bot runs as the requester's membership, but the system user has none
+  if (bot.runAsUser && requester?.reference === 'system') {
+    ctx.logger.warn('Skipping runAsUser Bot for system-authored resource', {
+      subscription: getReferenceString(subscription),
+      project: subscription.meta?.project,
+      bot: getReferenceString(bot),
+      resource: getReferenceString(resource),
+    });
+    return;
+  }
+
   let runAs: WithId<ProjectMembership> | undefined;
-  if (bot.runAsUser) {
-    runAs = await findProjectMembership(project, requester);
-  } else {
-    runAs = await findProjectMembership(project, createReference(bot));
+  if (projectId) {
+    runAs = await findProjectMembership(projectId, bot.runAsUser ? requester : createReference(bot));
   }
 
   if (!runAs) {
@@ -885,10 +1066,13 @@ async function execBot(
   const body = interaction === 'delete' ? { deletedResource: resource } : resource;
   const headers = buildRestHookHeaders(job, subscription, resource, interaction, JSON.stringify(body));
 
-  await executeBot({
+  const runAsProject = await getRunAsProject(runAs, project);
+
+  const result = await executeBot({
     subscription,
     bot,
     runAs,
+    runAsProject,
     requester,
     input: body,
     contentType: ContentType.FHIR_JSON,
@@ -896,17 +1080,30 @@ async function execBot(
     traceId: ctx.traceId,
     headers,
   });
+
+  // When bots are not enabled on the runAs project, executeBot records an AuditEvent and
+  // returns { success: false, logResult: 'Bots not enabled' }; treat this project configuration
+  // state as a no-op rather than failing or retrying the subscription job.
+  if (!result.success && isBotEnabledForProject(runAsProject)) {
+    // Keep logResult (which may contain PHI) out of the error; it is already on the AuditEvent
+    throw new BotExecutionFailedError({
+      resourceType: 'OperationOutcome',
+      issue: [{ severity: 'error', code: 'processing', details: { text: `Bot execution failed (Bot/${bot.id})` } }],
+    });
+  }
 }
 
 async function catchJobError(
   systemRepo: SystemRepository,
+  project: WithId<Project> | undefined,
   subscription: WithId<Subscription>,
   job: Job<SubscriptionJobData>,
   err: unknown
 ): Promise<void> {
   const maxJobAttempts =
     getExtension(subscription, 'https://medplum.com/fhir/StructureDefinition/subscription-max-attempts')
-      ?.valueInteger ?? DEFAULT_ATTEMPTS;
+      ?.valueInteger ??
+    (err instanceof BotExecutionFailedError ? DEFAULT_BOT_EXECUTION_FAILURE_ATTEMPTS : DEFAULT_ATTEMPTS);
 
   if (job.attemptsMade >= maxJobAttempts) {
     // All retries exhausted - record as a final failure for auto-disable tracking
@@ -914,7 +1111,7 @@ async function catchJobError(
     const triggers = await getSubscriptionAutoDisableTriggers(systemRepo, subscription.meta?.project);
     const result = await recordSubscriptionFailure(subscription.id, triggers);
     if (result) {
-      await autoDisableSubscription(systemRepo, result.trigger, subscription, result.failureCount);
+      await autoDisableSubscription(systemRepo, project, result.trigger, subscription, result.failureCount);
     }
     // Throw a special error type to force BullMQ to move the job to failed state, instead of retrying again
     throw new UnrecoverableError(err instanceof Error ? err.message : 'Subscription exhausted available retries');
@@ -931,6 +1128,7 @@ async function catchJobError(
 
 async function autoDisableSubscription(
   systemRepo: SystemRepository,
+  project: WithId<Project> | undefined,
   trigger: SubscriptionAutoDisableTrigger,
   subscription: WithId<Subscription>,
   failureCount: number
@@ -948,18 +1146,22 @@ async function autoDisableSubscription(
       { op: 'add', path: '/error', value: errorMessage },
     ];
 
-    await systemRepo.withTransaction(async () => {
-      await systemRepo.patchResource('Subscription', subscription.id, patch);
+    await systemRepo.withTransaction(
+      async (txRepo) => {
+        await txRepo.patchResource('Subscription', subscription.id, patch);
 
-      await createSubscriptionAuditEvent(
-        systemRepo,
-        subscription,
-        new Date().toISOString(),
-        AuditEventOutcome.SeriousFailure,
-        errorMessage,
-        subscription
-      );
-    });
+        await createSubscriptionAuditEvent(
+          txRepo,
+          project,
+          subscription,
+          new Date().toISOString(),
+          AuditEventOutcome.SeriousFailure,
+          errorMessage,
+          subscription
+        );
+      },
+      { resourceTypes: ['AuditEvent', 'Subscription'], source: 'autoDisableSubscription' }
+    );
 
     await clearSubscriptionFailures(subscription.id);
 
@@ -971,7 +1173,10 @@ async function autoDisableSubscription(
   } catch (err) {
     globalLogger.warn('Failed to auto-disable subscription', {
       subscription: subscription.id,
+      projectId: subscription?.meta?.project,
+      failureCount,
       error: err,
+      timeWindowSeconds: trigger.timeWindowSeconds,
     });
   }
 }

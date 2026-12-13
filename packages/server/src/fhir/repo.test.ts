@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import {
+  AccessPolicyInteraction,
   allOk,
   badRequest,
   created,
   createReference,
+  forbidden,
   getReferenceString,
+  isGone,
   isOk,
   normalizeErrorString,
   notFound,
@@ -15,7 +18,9 @@ import {
   parseSearchRequest,
   preconditionFailed,
 } from '@medplum/core';
+import { RepositoryMode } from '@medplum/fhir-router';
 import type {
+  AuditEvent,
   Binary,
   BundleEntry,
   Login,
@@ -26,58 +31,106 @@ import type {
   Project,
   ProjectMembership,
   Questionnaire,
+  Reference,
   ResearchDefinition,
   ResourceType,
   ServiceRequest,
+  Subscription,
   User,
   UserConfiguration,
 } from '@medplum/fhirtypes';
-import { randomBytes, randomUUID } from 'crypto';
-import type { PoolClient } from 'pg';
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { MockInstance } from 'vitest';
+import { vi } from 'vitest';
 import { initAppServices, shutdownApp } from '../app';
 import { getConfig, loadTestConfig } from '../config/loader';
 import { r4ProjectId, systemResourceProjectId } from '../constants';
-import { DatabaseMode } from '../database';
-import { getLogger } from '../logger';
-import { bundleContains, createTestProject, withTestContext } from '../test.setup';
+import { DatabaseMode, getDatabasePool } from '../database';
+import { getLogger, globalLogger } from '../logger';
+import { getBinaryStorageKey } from '../storage/base';
+import { getBinaryStorage } from '../storage/loader';
+import {
+  bundleContains,
+  createTestProject,
+  getSuperAdminTestProject,
+  mockStdoutWrite,
+  spyOnQuery,
+  withTestContext,
+} from '../test.setup';
 import { AuditEventOutcome, createAuditEvent, ReadInteraction, RestfulOperationType } from '../util/auditevent';
 import * as workersModule from '../workers';
 import { getRepoForLogin } from './accesspolicy';
-import { getGlobalSystemRepo, getProjectSystemRepo, getShardSystemRepo, Repository } from './repo';
-import { RepositoryConnection } from './repository/repository-connection';
-import { PostgresError, SelectQuery } from './sql';
+import type { SystemRepository } from './repo';
+import { getShardSystemRepo, Repository } from './repo';
+import { repoAccess } from './repository/access-tracker';
+import { buildResourceCacheDelete, getResourceCacheEntry, writeResourceCache } from './repository/resource-cache';
+import { ExpungedHistoryTag } from './repository/row-builder';
+import { PLACEHOLDER_SHARD_ID } from './sharding';
+import { SelectQuery } from './sql';
 import * as tokenColumnModule from './token-column';
 
-jest.mock('hibp');
-
 describe('FHIR Repo', () => {
-  const globalSystemRepo = getGlobalSystemRepo();
   let testProject: WithId<Project>;
-
   let testProjectRepo: Repository;
-  let systemRepo: Repository;
+  let systemRepo: SystemRepository;
+  let stdoutSpy: MockInstance<typeof process.stdout.write>;
 
   beforeAll(async () => {
+    stdoutSpy = mockStdoutWrite();
+
     const config = await loadTestConfig();
     await initAppServices(config);
 
-    testProject = await globalSystemRepo.createResource({
-      resourceType: 'Project',
-      id: randomUUID(),
-    });
-    systemRepo = await getProjectSystemRepo(testProject);
-    testProjectRepo = new Repository({
-      projects: [testProject],
-      extendedMode: true,
-      author: {
-        reference: 'Practitioner/' + randomUUID(),
-      },
-    });
+    ({ project: testProject, repo: testProjectRepo } = await createTestProject({ withRepo: true }));
+    systemRepo = testProjectRepo.getSystemRepo();
   });
 
   afterAll(async () => {
     await shutdownApp();
+    stdoutSpy.mockRestore();
   });
+
+  test('Reject non-UUID meta.project', () =>
+    withTestContext(async () => {
+      await expect(
+        systemRepo.createResource<Patient>({ resourceType: 'Patient', meta: { project: 'new' } })
+      ).rejects.toThrow('Invalid meta.project');
+    }));
+
+  test('AuditEvent gets v7 id and versionId; other types keep v4', () =>
+    withTestContext(async () => {
+      const uuidVersion = (uuid: string | undefined): string | undefined => uuid?.[14];
+      const auditEvent = await systemRepo.createResource<AuditEvent>({
+        resourceType: 'AuditEvent',
+        type: { code: 'rest' },
+        recorded: new Date().toISOString(),
+        agent: [{ requestor: true }],
+        source: { observer: { display: 'test' } },
+      });
+      expect(uuidVersion(auditEvent.id)).toBe('7');
+      expect(uuidVersion(auditEvent.meta?.versionId)).toBe('7');
+
+      const updated = await systemRepo.updateResource<AuditEvent>({ ...auditEvent, outcome: '0' });
+      expect(updated.meta?.versionId).not.toBe(auditEvent.meta?.versionId);
+      expect(uuidVersion(updated.meta?.versionId)).toBe('7');
+
+      const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+      expect(uuidVersion(patient.id)).toBe('4');
+      expect(uuidVersion(patient.meta?.versionId)).toBe('4');
+    }));
+
+  test('Login with membership and Project/new placeholder', () =>
+    withTestContext(async () => {
+      const login = await systemRepo.createResource<Login>({
+        resourceType: 'Login',
+        authMethod: 'password',
+        authTime: new Date().toISOString(),
+        user: { reference: 'User/' + randomUUID() },
+        project: { reference: 'Project/new' },
+        membership: { reference: 'ProjectMembership/' + randomUUID() },
+      });
+      expect(login.meta?.project).toBeUndefined();
+    }));
 
   test('getRepoForLogin', async () => {
     await expect(
@@ -94,10 +147,121 @@ describe('FHIR Repo', () => {
     ).rejects.toThrow('Invalid reference');
   });
 
+  test('Enterprise access is limited to super admins', () => {
+    expect(testProjectRepo.supportsInteraction(AccessPolicyInteraction.READ, 'Enterprise')).toBe(false);
+    expect(testProjectRepo.getSystemRepo().supportsInteraction(AccessPolicyInteraction.READ, 'Enterprise')).toBe(true);
+  });
+
+  describe('setMode routes reads to reader until writer promotion', () => {
+    type PoolQuerySpy = MockInstance<ReturnType<typeof getDatabasePool>['query']>;
+    let readerPoolQuerySpy: PoolQuerySpy;
+    let writerPoolQuerySpy: PoolQuerySpy;
+
+    function resetSpies(): void {
+      readerPoolQuerySpy.mockClear();
+      writerPoolQuerySpy.mockClear();
+    }
+
+    beforeAll(() => {
+      readerPoolQuerySpy = vi.spyOn(getDatabasePool(DatabaseMode.READER, testProjectRepo.shardId), 'query');
+      writerPoolQuerySpy = vi.spyOn(getDatabasePool(DatabaseMode.WRITER, testProjectRepo.shardId), 'query');
+    });
+
+    beforeEach(() => {
+      resetSpies();
+    });
+
+    afterAll(() => {
+      readerPoolQuerySpy.mockRestore();
+      writerPoolQuerySpy.mockRestore();
+    });
+
+    test('on creates', () =>
+      withTestContext(async () => {
+        const repo = testProjectRepo.clone();
+
+        repo.setMode(RepositoryMode.READER);
+        await expect(repo.readResource('Patient', randomUUID())).rejects.toThrow('Not found');
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(repo.mode).toBe(RepositoryMode.READER);
+        resetSpies();
+
+        await repo.createResource<Patient>({ resourceType: 'Patient' });
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(repo.mode).toBe(RepositoryMode.WRITER);
+        resetSpies();
+
+        await expect(repo.readResource('Patient', randomUUID())).rejects.toThrow('Not found'); // randomUUID to ensure cache miss
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(repo.mode).toBe(RepositoryMode.WRITER);
+        resetSpies();
+
+        repo.setMode(RepositoryMode.READER);
+        await expect(repo.readResource('Patient', randomUUID())).rejects.toThrow('Not found');
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(repo.mode).toBe(RepositoryMode.READER);
+      }));
+
+    test('on updates', () =>
+      withTestContext(async () => {
+        // AuditEvent since it does not get cached on writes
+        const auditEvent = await testProjectRepo
+          .clone()
+          .createResource(
+            createAuditEvent(
+              RestfulOperationType,
+              ReadInteraction,
+              { resourceType: 'Project', id: randomUUID() },
+              { reference: 'Practitioner/user-123' },
+              undefined,
+              AuditEventOutcome.Success
+            )
+          );
+
+        const repo = testProjectRepo.clone();
+
+        repo.setMode(RepositoryMode.READER);
+        await expect(repo.readResource('AuditEvent', randomUUID())).rejects.toThrow('Not found');
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        resetSpies();
+
+        // in reader mode, no reader pool query is made for updateResource
+        await repo.updateResource({ ...auditEvent, outcomeDesc: 'updated' });
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(repo.mode).toBe(RepositoryMode.WRITER);
+        resetSpies();
+
+        await expect(repo.readResource('AuditEvent', randomUUID())).rejects.toThrow('Not found');
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(repo.mode).toBe(RepositoryMode.WRITER);
+        resetSpies();
+
+        await repo.updateResource({ ...auditEvent, outcomeDesc: 'something new' });
+        expect(readerPoolQuerySpy).toHaveBeenCalledTimes(0);
+        expect(writerPoolQuerySpy).toHaveBeenCalledTimes(1);
+        expect(repo.mode).toBe(RepositoryMode.WRITER);
+      }));
+  });
+
+  test('getSearchProjectIds', () => {
+    expect(testProjectRepo.getSearchProjectIds('Patient')).toStrictEqual([testProject.id]);
+    expect(new Repository({ ...testProjectRepo.getConfig(), superAdmin: true }).getSearchProjectIds('Patient')).toBe(
+      undefined
+    );
+    expect(getShardSystemRepo(PLACEHOLDER_SHARD_ID).getSearchProjectIds('Patient')).toBe(undefined);
+  });
+
   test('Read resource with undefined id', async () => {
     try {
       await systemRepo.readResource('Patient', undefined as unknown as string);
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(isOk(outcome)).toBe(false);
@@ -107,7 +271,7 @@ describe('FHIR Repo', () => {
   test('Read resource with blank id', async () => {
     try {
       await systemRepo.readResource('Patient', '');
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(isOk(outcome)).toBe(false);
@@ -117,11 +281,67 @@ describe('FHIR Repo', () => {
   test('Read resource with invalid id', async () => {
     try {
       await systemRepo.readResource('Patient', 'x');
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(isOk(outcome)).toBe(false);
     }
+  });
+
+  test('Read Binary requires access to securityContext', async () => {
+    const patient = await withTestContext(() => testProjectRepo.createResource<Patient>({ resourceType: 'Patient' }));
+    const binary = await withTestContext(() =>
+      testProjectRepo.createResource<Binary>({
+        resourceType: 'Binary',
+        contentType: 'text/plain',
+        securityContext: createReference(patient),
+      })
+    );
+    const versionId = binary.meta?.versionId as string;
+
+    const repoWithoutPatientAccess = new Repository({
+      ...testProjectRepo.getConfig(),
+      accessPolicy: {
+        resourceType: 'AccessPolicy',
+        resource: [{ resourceType: 'Binary', interaction: ['read', 'vread'] }],
+      },
+    });
+
+    await expect(repoWithoutPatientAccess.readResource<Binary>('Binary', binary.id)).rejects.toThrow();
+    await expect(repoWithoutPatientAccess.readReference<Binary>(createReference(binary))).rejects.toThrow();
+    await expect(repoWithoutPatientAccess.readVersion<Binary>('Binary', binary.id, versionId)).rejects.toThrow();
+    await expect(repoWithoutPatientAccess.readReferences<Binary>([createReference(binary)])).rejects.toThrow(
+      new OperationOutcomeError(forbidden)
+    );
+
+    const repoWithPatientAccess = new Repository({
+      ...testProjectRepo.getConfig(),
+      accessPolicy: {
+        resourceType: 'AccessPolicy',
+        resource: [{ resourceType: 'Binary' }, { resourceType: 'Patient' }],
+      },
+    });
+
+    await expect(repoWithPatientAccess.readResource<Binary>('Binary', binary.id)).resolves.toMatchObject({
+      id: binary.id,
+    });
+    await expect(repoWithPatientAccess.readReference<Binary>(createReference(binary))).resolves.toMatchObject({
+      id: binary.id,
+    });
+  });
+
+  test('Write Binary rejects Binary securityContext', async () => {
+    const binary = await withTestContext(() =>
+      systemRepo.createResource<Binary>({
+        resourceType: 'Binary',
+        contentType: 'text/plain',
+        data: Buffer.from('recursive security context').toString('base64'),
+      })
+    );
+
+    await expect(
+      systemRepo.updateResource<Binary>({ ...binary, securityContext: createReference(binary) })
+    ).rejects.toThrow('Binary.securityContext cannot reference another Binary');
   });
 
   test('Read invalid resource with `checkCacheOnly` set', async () => {
@@ -131,12 +351,12 @@ describe('FHIR Repo', () => {
   });
 
   test('Read AuditEvent after update', async () => {
-    const projectId = randomUUID();
+    const projectId = testProject.id;
     const resource = await systemRepo.createResource({ resourceType: 'Patient', meta: { project: projectId } });
     const data = createAuditEvent(
       RestfulOperationType,
       ReadInteraction,
-      projectId,
+      testProject,
       undefined,
       undefined,
       AuditEventOutcome.Success,
@@ -155,31 +375,75 @@ describe('FHIR Repo', () => {
     expect(updatedEvent.outcomeDesc).toStrictEqual(auditEvent.outcomeDesc);
   });
 
+  test('Does not cache reads from the reader', () =>
+    withTestContext(async () => {
+      const patient = await testProjectRepo.createResource<Patient>({ resourceType: 'Patient' });
+      await writeResourceCache([buildResourceCacheDelete('Patient', [patient.id])]);
+
+      const repo = testProjectRepo.clone();
+      repo.setMode(RepositoryMode.READER);
+      await repo.readResource('Patient', patient.id);
+      await expect(getResourceCacheEntry('Patient', patient.id)).resolves.toBeUndefined();
+
+      await testProjectRepo.readResource('Patient', patient.id);
+      await expect(getResourceCacheEntry('Patient', patient.id)).resolves.toBeDefined();
+    }));
+
+  test('Only caches on read when cacheResourcesOnWrite is disabled', async () => {
+    const prevCacheResourcesOnWrite = getConfig().cacheResourcesOnWrite;
+    getConfig().cacheResourcesOnWrite = false;
+    try {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: testProject.id },
+      });
+      await expect(getResourceCacheEntry('Patient', patient.id)).resolves.toBeUndefined();
+
+      await systemRepo.readResource('Patient', patient.id);
+      await expect(getResourceCacheEntry('Patient', patient.id)).resolves.toBeDefined();
+
+      const updated = await systemRepo.updateResource<Patient>({ ...patient, active: true });
+      const cacheEntry = await getResourceCacheEntry<Patient>('Patient', patient.id);
+      expect(cacheEntry?.resource.meta?.versionId).toStrictEqual(updated.meta?.versionId);
+
+      // Cache-only resources must still be written to the cache
+      const login = await systemRepo.createResource<Login>({
+        resourceType: 'Login',
+        authMethod: 'client',
+        user: { reference: 'ClientApplication/' + randomUUID() },
+        authTime: new Date().toISOString(),
+      });
+      await expect(getResourceCacheEntry('Login', login.id)).resolves.toBeDefined();
+    } finally {
+      getConfig().cacheResourcesOnWrite = prevCacheResourcesOnWrite;
+    }
+  });
+
   test('Repo read malformed reference', async () => {
     try {
       await systemRepo.readReference({ reference: undefined });
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       expect((err as OperationOutcome).id).not.toBe('ok');
     }
 
     try {
       await systemRepo.readReference({ reference: '' });
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       expect((err as OperationOutcome).id).not.toBe('ok');
     }
 
     try {
       await systemRepo.readReference({ reference: '////' });
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       expect((err as OperationOutcome).id).not.toBe('ok');
     }
 
     try {
       await systemRepo.readReference({ reference: 'Patient/123/foo' });
-      fail('Should have thrown');
+      expect.fail('Should have thrown');
     } catch (err) {
       expect((err as OperationOutcome).id).not.toBe('ok');
     }
@@ -210,6 +474,111 @@ describe('FHIR Repo', () => {
     expect((results[3] as OperationOutcomeError).outcome.id).toBe('not-found');
     expect((results[4] as WithId<Patient>).id).toBe(patient.id);
     expect((results[5] as OperationOutcomeError).outcome.id).toBe('not-found');
+  });
+
+  test('Logs mixed cache access for readReferences across split resource types', async () => {
+    const infoSpy = vi.spyOn(getLogger(), 'info').mockImplementation(() => {});
+    const project = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Split Cache Project' });
+    const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+
+    await systemRepo.readReferences([{ reference: `Project/${project.id}` }, { reference: `Patient/${patient.id}` }]);
+
+    expect(infoSpy).toHaveBeenCalledWith(
+      '[RepoSplit] Mixed resource access',
+      expect.objectContaining({
+        scope: 'statement',
+        layer: 'cache',
+        operation: 'read',
+        source: 'repo.getCacheEntries',
+        globalResourceTypes: expect.toContainExactly(['Project']),
+        projectResourceTypes: expect.toContainExactly(['Patient']),
+      })
+    );
+  });
+
+  test('Logs mixed SQL access for multi-type search across split resource types', async () => {
+    const infoSpy = vi.spyOn(getLogger(), 'info').mockImplementation(() => {});
+    await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Split Search Project' });
+    await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+
+    await systemRepo.search({
+      resourceType: 'Patient',
+      types: ['Project', 'Patient'],
+      count: 10,
+      offset: 0,
+    });
+
+    expect(infoSpy).toHaveBeenCalledWith(
+      '[RepoSplit] Mixed resource access',
+      expect.objectContaining({
+        scope: 'statement',
+        layer: 'sql',
+        operation: 'read',
+        source: 'search.getSearchEntries',
+        globalResourceTypes: expect.toContainExactly(['Project']),
+        projectResourceTypes: expect.toContainExactly(['Patient']),
+      })
+    );
+  });
+
+  test('Includes numResults in search AuditEvent entity detail', () =>
+    withTestContext(async () => {
+      const { repo } = await createTestProject({ withRepo: true });
+      const prevLogAuditEvents = getConfig().logAuditEvents;
+      getConfig().logAuditEvents = true;
+      const writeSpy = vi.spyOn(globalLogger, 'write' as any).mockImplementation(() => undefined);
+
+      try {
+        const family = randomUUID();
+        const p1 = await repo.createResource<Patient>({ resourceType: 'Patient', name: [{ family }] });
+        const p2 = await repo.createResource<Patient>({ resourceType: 'Patient', name: [{ family }] });
+
+        writeSpy.mockClear();
+        await repo.search({
+          resourceType: 'Patient',
+          filters: [{ code: 'family', operator: Operator.EQUALS, value: family }],
+        });
+
+        const auditEventLog = writeSpy.mock.calls.map((call) => call[0] as string).find((s) => s.includes('search'));
+        expect(auditEventLog).toBeDefined();
+        const auditEvent = JSON.parse(auditEventLog as string) as AuditEvent;
+        expect(auditEvent.entity?.[0].detail).toContainExactly([
+          { type: 'result', valueString: getReferenceString(p1) },
+          { type: 'result', valueString: getReferenceString(p2) },
+        ]);
+      } finally {
+        getConfig().logAuditEvents = prevLogAuditEvents;
+        writeSpy.mockRestore();
+      }
+    }));
+
+  test('Logs mixed transaction access across repo and system repo', async () => {
+    const infoSpy = vi.spyOn(getLogger(), 'info').mockImplementation(() => {});
+    const project = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Split Tx Project' });
+    const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+
+    await systemRepo.withTransaction(
+      async (txRepo) => {
+        await txRepo.readResource('Patient', patient.id);
+        await txRepo.getSystemRepo().readResource('Project', project.id);
+      },
+      {
+        resourceTypes: ['Patient', 'Project'],
+        source: 'repo.test.mixedTransactionAccess',
+      }
+    );
+
+    expect(infoSpy).toHaveBeenCalledWith(
+      '[RepoSplit] Mixed transaction access',
+      expect.objectContaining({
+        scope: 'transaction',
+        status: 'committed',
+        globalResourceTypes: expect.toContainExactly(['Project']),
+        projectResourceTypes: expect.toContainExactly(['Patient']),
+        readResourceTypes: expect.toContainExactly(['Patient', 'Project']),
+        writeResourceTypes: expect.toContainExactly([]),
+      })
+    );
   });
 
   describe('Read history', () => {
@@ -282,6 +651,8 @@ describe('FHIR Repo', () => {
         resourceType: 'Patient',
         name: [{ given: ['Update1'], family: 'Update1' }],
       });
+      const upperId = patient1.id.toUpperCase();
+      await systemRepo.updateResource<Patient>({ ...patient1, id: upperId, gender: 'unknown' });
 
       const patient2 = await systemRepo.updateResource<Patient>({
         ...(patient1 as Patient),
@@ -290,6 +661,9 @@ describe('FHIR Repo', () => {
 
       expect(patient2.id).toStrictEqual(patient1.id);
       expect(patient2.meta?.versionId).not.toStrictEqual(patient1.meta?.versionId);
+      await expect(systemRepo.readResource<Patient>('Patient', upperId)).resolves.toMatchObject({
+        meta: { versionId: patient2.meta?.versionId },
+      });
     }));
 
   test('Update patient remove meta.profile', () =>
@@ -300,8 +674,7 @@ describe('FHIR Repo', () => {
         meta: { profile: [profileUrl] },
         name: [{ given: ['Update1'], family: 'Update1' }],
       });
-      expect(patient1.meta?.profile).toStrictEqual(expect.arrayContaining([profileUrl]));
-      expect(patient1.meta?.profile?.length).toStrictEqual(1);
+      expect(patient1.meta?.profile).toContainExactly([profileUrl]);
 
       const patientWithoutProfile = { ...patient1 };
       delete (patientWithoutProfile.meta as any).profile;
@@ -394,7 +767,7 @@ describe('FHIR Repo', () => {
       expect(patient.meta?.author?.reference).toStrictEqual('system');
     }));
 
-  test('Create Patient as system on behalf of author', () =>
+  test('Create Patient as system ignores submitted meta.author', () =>
     withTestContext(async () => {
       const author = 'Practitioner/' + randomUUID();
       const patient = await systemRepo.createResource<Patient>({
@@ -407,13 +780,83 @@ describe('FHIR Repo', () => {
         },
       });
 
-      expect(patient.meta?.author?.reference).toStrictEqual(author);
+      expect(patient.meta?.author?.reference).toStrictEqual('system');
+    }));
+
+  test('Super Admin update ignores submitted meta.author', () =>
+    withTestContext(async () => {
+      const { client, repo } = await getSuperAdminTestProject();
+      const fakeAuthor = 'Practitioner/' + randomUUID();
+
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      expect(patient.meta?.author?.reference).toStrictEqual(getReferenceString(client));
+
+      const updated = await repo.updateResource<Patient>({
+        ...patient,
+        name: [{ given: ['Alice'], family: 'Jones' }],
+        meta: {
+          ...patient.meta,
+          author: { reference: fakeAuthor },
+        },
+      });
+
+      expect(updated.meta?.author?.reference).toStrictEqual(getReferenceString(client));
+    }));
+
+  test('Create Patient ignores submitted meta.deleted', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+        meta: {
+          deleted: true,
+        },
+      });
+
+      expect(patient.meta?.deleted).toBeUndefined();
+
+      const searchResult = await systemRepo.search({
+        resourceType: 'Patient',
+        filters: [{ code: '_id', operator: Operator.EQUALS, value: patient.id }],
+      });
+      expect(searchResult.entry?.length).toBe(1);
+      expect((searchResult.entry?.[0]?.resource as Patient)?.name?.[0]?.family).toStrictEqual('Smith');
+    }));
+
+  test('Update Patient ignores submitted meta.deleted', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      const updated = await systemRepo.updateResource<Patient>({
+        ...patient,
+        name: [{ given: ['Alice'], family: 'Jones' }],
+        meta: {
+          ...patient.meta,
+          deleted: true,
+        },
+      });
+
+      expect(updated.meta?.deleted).toBeUndefined();
+
+      const searchResult = await systemRepo.search({
+        resourceType: 'Patient',
+        filters: [{ code: '_id', operator: Operator.EQUALS, value: patient.id }],
+      });
+      expect(searchResult.entry?.length).toBe(1);
+      expect((searchResult.entry?.[0]?.resource as Patient)?.name?.[0]?.family).toStrictEqual('Jones');
     }));
 
   test('Create Patient as ClientApplication with no author', () =>
     withTestContext(async () => {
       const { client, repo } = await createTestProject({ withClient: true, withRepo: true });
-      const addBackgroundJobsSpy = jest.spyOn(workersModule, 'addBackgroundJobs').mockResolvedValue(undefined);
+      const addBackgroundJobsSpy = vi.spyOn(workersModule, 'addBackgroundJobs').mockResolvedValue(undefined);
       try {
         const patient = await repo.createResource<Patient>({
           resourceType: 'Patient',
@@ -450,6 +893,7 @@ describe('FHIR Repo', () => {
       const author = 'Practitioner/' + randomUUID();
 
       const repo = new Repository({
+        routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
         extendedMode: true,
         author: {
           reference: author,
@@ -470,6 +914,7 @@ describe('FHIR Repo', () => {
       const fakeAuthor = 'Practitioner/' + randomUUID();
 
       const repo = new Repository({
+        routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
         extendedMode: true,
         author: {
           reference: author,
@@ -493,13 +938,61 @@ describe('FHIR Repo', () => {
       expect(patient.meta?.author?.reference).toStrictEqual(author);
     }));
 
+  test('Security filters fail closed when no entry grants the interactions', () =>
+    withTestContext(async () => {
+      const { project, repo } = await createTestProject({
+        withRepo: true,
+        accessPolicy: { resourceType: 'AccessPolicy', resource: [{ resourceType: 'Patient', interaction: ['read'] }] },
+      });
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: project.id },
+      });
+
+      const countVisible = async (interactions: AccessPolicyInteraction[]): Promise<number> => {
+        const builder = new SelectQuery('Patient').column('id').where('id', '=', patient.id);
+        repo.addSecurityFilters(builder, 'Patient', interactions);
+        return (await repo.sqlRead(builder, 'Patient', { mode: DatabaseMode.WRITER })).length;
+      };
+
+      expect(await countVisible([AccessPolicyInteraction.READ])).toBe(1);
+      expect(await countVisible([AccessPolicyInteraction.SEARCH])).toBe(0);
+      expect(await countVisible([])).toBe(0);
+    }));
+
+  test('Security filters do not let a readonly entry grant write interactions', () =>
+    withTestContext(async () => {
+      const { project } = await createTestProject();
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: project.id },
+      });
+      // Bypasses getUserConfiguration, which expands readonly into an interaction list for membership entries
+      const repo = new Repository({
+        routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
+        projects: [project],
+        author: { reference: 'Practitioner/' + randomUUID() },
+        accessPolicy: { resourceType: 'AccessPolicy', resource: [{ resourceType: 'Patient', readonly: true }] },
+      });
+
+      const countVisible = async (interactions: AccessPolicyInteraction[]): Promise<number> => {
+        const builder = new SelectQuery('Patient').column('id').where('id', '=', patient.id);
+        repo.addSecurityFilters(builder, 'Patient', interactions);
+        return (await repo.sqlRead(builder, 'Patient', { mode: DatabaseMode.WRITER })).length;
+      };
+
+      expect(await countVisible([AccessPolicyInteraction.READ])).toBe(1);
+      expect(await countVisible([AccessPolicyInteraction.UPDATE])).toBe(0);
+      expect(await countVisible([AccessPolicyInteraction.DELETE])).toBe(0);
+    }));
+
   test('Skip background jobs when configured', () =>
     withTestContext(async () => {
       const { project } = await createTestProject();
 
       const repo = new Repository({
+        routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
         projects: [project],
-        currentProject: project,
         extendedMode: true,
         skipBackgroundJobs: true,
         author: {
@@ -509,10 +1002,10 @@ describe('FHIR Repo', () => {
 
       expect(repo.getSystemRepo().getConfig().skipBackgroundJobs).toBe(true);
       expect(
-        getShardSystemRepo('test-shard', undefined, { skipBackgroundJobs: true }).getConfig().skipBackgroundJobs
+        getShardSystemRepo(PLACEHOLDER_SHARD_ID, undefined, { skipBackgroundJobs: true }).getConfig().skipBackgroundJobs
       ).toBe(true);
 
-      const addBackgroundJobsSpy = jest.spyOn(workersModule, 'addBackgroundJobs').mockResolvedValue(undefined);
+      const addBackgroundJobsSpy = vi.spyOn(workersModule, 'addBackgroundJobs').mockResolvedValue(undefined);
       // Check that createResource, updateResource, and deleteResource all skip addBackgroundJobs.
       const patient = await repo.createResource<Patient>({
         resourceType: 'Patient',
@@ -556,6 +1049,7 @@ describe('FHIR Repo', () => {
       const author = 'Practitioner/' + randomUUID();
 
       const repo = new Repository({
+        routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
         extendedMode: true,
         author: {
           reference: author,
@@ -609,7 +1103,7 @@ describe('FHIR Repo', () => {
 
       try {
         await systemRepo.updateResource(rest);
-        fail('Should have thrown');
+        expect.fail('Should have thrown');
       } catch (err) {
         expect((err as OperationOutcomeError).outcome).toMatchObject(badRequest('Missing id'));
       }
@@ -674,6 +1168,37 @@ describe('FHIR Repo', () => {
       ).rejects.toThrow(new OperationOutcomeError(preconditionFailed));
     }));
 
+  test('Delete resource with ifMatch', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+      const updated = await systemRepo.updateResource<Patient>({ ...patient, active: true });
+
+      // A stale version leaves the resource in place
+      await expect(
+        systemRepo.deleteResource('Patient', patient.id, { ifMatch: patient.meta?.versionId })
+      ).rejects.toThrow(new OperationOutcomeError(preconditionFailed));
+      await expect(systemRepo.readResource<Patient>('Patient', patient.id)).resolves.toMatchObject({ active: true });
+
+      await systemRepo.deleteResource('Patient', patient.id, { ifMatch: updated.meta?.versionId });
+
+      // Once deleted, every version is stale, but a plain delete stays idempotent
+      await expect(
+        systemRepo.deleteResource('Patient', patient.id, { ifMatch: updated.meta?.versionId })
+      ).rejects.toThrow(new OperationOutcomeError(preconditionFailed));
+      await systemRepo.deleteResource('Patient', patient.id);
+
+      // Cache-only resources have no database row to re-check
+      const subscription = await testProjectRepo.createResource<Subscription>({
+        resourceType: 'Subscription',
+        reason: 'test',
+        status: 'active',
+        criteria: 'Patient',
+        channel: { type: 'websocket' },
+      });
+      await testProjectRepo.deleteResource('Subscription', subscription.id, { ifMatch: subscription.meta?.versionId });
+      await expect(testProjectRepo.readResource('Subscription', subscription.id)).rejects.toThrow('Not found');
+    }));
+
   test('Patch resource with implicit array creation', () =>
     withTestContext(async () => {
       const patient = await systemRepo.createResource<Patient>({
@@ -686,6 +1211,86 @@ describe('FHIR Repo', () => {
       ]);
       expect(patched.identifier?.at(0)?.system).toStrictEqual('https://example.com');
       expect(patched.identifier?.at(0)?.value).toStrictEqual('123');
+    }));
+
+  test('Patch resource with FHIRPath Patch body', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ family: 'Test' }],
+      });
+
+      const patched = await systemRepo.patchResource<Patient>(patient.resourceType, patient.id, {
+        resourceType: 'Parameters',
+        parameter: [
+          {
+            name: 'operation',
+            part: [
+              { name: 'type', valueCode: 'add' },
+              { name: 'path', valueString: `Patient.name.where(family = 'Test')` },
+              { name: 'name', valueString: 'given' },
+              { name: 'value', valueString: 'Jan' },
+            ],
+          },
+        ],
+      });
+      expect(patched.name?.[0]?.given).toStrictEqual(['Jan']);
+    }));
+
+  test('Patch resource with empty FHIRPath Patch body', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ family: 'Test' }],
+      });
+
+      const patched = await systemRepo.patchResource<Patient>(patient.resourceType, patient.id, {
+        resourceType: 'Parameters',
+        // Invalid patch body: patch operation with unknown type
+        parameter: [
+          {
+            name: 'operation',
+            part: [
+              { name: 'type', valueCode: 'unsupported' },
+              { name: 'path', valueString: 'Patient' },
+            ],
+          },
+        ],
+      });
+      // Resource should be returned unaltered, since invalid operation was ignored
+      expect(patched.meta?.versionId).toStrictEqual(patient.meta?.versionId);
+    }));
+
+  test('Patch resource with invalid FHIRPath Patch body', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ family: 'Test' }],
+      });
+
+      const patched = await systemRepo.patchResource<Patient>(patient.resourceType, patient.id, {
+        resourceType: 'Parameters',
+      });
+      // Resource should be returned unaltered
+      expect(patched.meta?.versionId).toStrictEqual(patient.meta?.versionId);
+    }));
+
+  test('Patch preserves resource type and ID', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+
+      await expect(
+        systemRepo.patchResource('Patient', patient.id, [{ op: 'replace', path: '/resourceType', value: ['Patient'] }])
+      ).rejects.toThrow('Patch cannot change resource type');
+      await expect(
+        systemRepo.patchResource('Patient', patient.id, [{ op: 'replace', path: '/id', value: randomUUID() }])
+      ).rejects.toThrow('Patch cannot change resource ID');
+      await expect(
+        systemRepo.updateResource({ ...patient, resourceType: ['Patient'] } as unknown as Patient)
+      ).rejects.toThrow('Invalid resource type');
+
+      const check = await systemRepo.readResource<Patient>('Patient', patient.id);
+      expect(check.meta?.versionId).toStrictEqual(patient.meta?.versionId);
     }));
 
   test('Compartment permissions', () =>
@@ -705,7 +1310,7 @@ describe('FHIR Repo', () => {
       const { repo: repo2 } = await createTestProject({ withRepo: true });
       try {
         await repo2.readResource('Patient', patient1.id);
-        fail('Should have thrown');
+        expect.fail('Should have thrown');
       } catch (err) {
         expect((err as OperationOutcomeError).outcome).toMatchObject(notFound);
       }
@@ -727,6 +1332,37 @@ describe('FHIR Repo', () => {
 
       const history2 = await systemRepo.readHistory('Patient', patient.id);
       expect(history2.entry?.length).toBe(2);
+      expect(history2.entry?.[0]?.request?.method).toStrictEqual('DELETE');
+      expect(history2.entry?.[0]?.request?.url).toStrictEqual(`Patient/${patient.id}`);
+
+      const tombstoneRows = await systemRepo.sqlRead(
+        new SelectQuery('Patient_History')
+          .column('versionId')
+          .column('content')
+          .where('id', '=', patient.id)
+          .orderBy('lastUpdated', true)
+          .limit(1),
+        'Patient'
+      );
+      expect(tombstoneRows).toHaveLength(1);
+      const deleteVersionId = tombstoneRows[0].versionId as string;
+      const tombstone = JSON.parse(tombstoneRows[0].content as string);
+      expect(tombstone).toMatchObject({
+        resourceType: 'Patient',
+        id: patient.id,
+        meta: {
+          versionId: deleteVersionId,
+          deleted: true,
+        },
+      });
+      expect(tombstone.meta?.author?.reference).toBeDefined();
+
+      try {
+        await systemRepo.readVersion('Patient', patient.id, deleteVersionId);
+        expect.fail('Expected error');
+      } catch (err) {
+        expect(isGone((err as OperationOutcomeError).outcome)).toBe(true);
+      }
 
       // Restore the patient
       await systemRepo.updateResource({ ...patient, meta: undefined });
@@ -737,11 +1373,81 @@ describe('FHIR Repo', () => {
       const entries = history3.entry as BundleEntry[];
       expect(entries[0].response?.status).toStrictEqual('200');
       expect(entries[0].resource).toBeDefined();
+      expect(entries[1].request?.method).toStrictEqual('DELETE');
+      expect(entries[1].request?.url).toStrictEqual(`Patient/${patient.id}`);
       expect(entries[1].response?.status).toStrictEqual('410');
       expect((entries[1].response?.outcome as OperationOutcome).issue?.[0]?.details?.text).toMatch(/Deleted on /);
       expect(entries[1].resource).toBeUndefined();
       expect(entries[2].response?.status).toStrictEqual('200');
       expect(entries[2].resource).toBeDefined();
+    }));
+
+  test('readVersion returns an unshared resource', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+      const versionId = patient.meta?.versionId as string;
+
+      // Callers mutate the result of readVersion in place rather than cloning it first,
+      // so each read must return structure that is not shared with any cache or other reader.
+      const first = await systemRepo.readVersion<Patient>('Patient', patient.id, versionId);
+      const second = await systemRepo.readVersion<Patient>('Patient', patient.id, versionId);
+      expect(first).not.toBe(second);
+      expect(first.name).not.toBe(second.name);
+      expect(first.name?.[0]).not.toBe(second.name?.[0]);
+
+      (first.name as object[])[0] = { family: 'Mutated' };
+      expect(second.name?.[0]?.family).toStrictEqual('Smith');
+    }));
+
+  test('Restore deleted resource', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      await systemRepo.deleteResource('Patient', patient.id);
+
+      const history = await systemRepo.readHistory<Patient>('Patient', patient.id);
+      expect(
+        history.entry?.some(
+          (entry) =>
+            entry.response?.status === '410' &&
+            entry.response?.outcome?.issue?.some((issue) => issue.code === 'deleted') === true
+        ) ?? false
+      ).toBe(true);
+
+      const latestVersion = history.entry?.find((e) => e.response?.status === '200' && e.resource)?.resource as
+        WithId<Patient> | undefined;
+      expect(latestVersion).toBeDefined();
+      if (!latestVersion) {
+        throw new Error('Expected latest version');
+      }
+
+      let resourceToRestore: WithId<Patient> = latestVersion;
+      if (latestVersion.meta?.deleted) {
+        const { deleted: _deleted, ...meta } = latestVersion.meta;
+        resourceToRestore = { ...latestVersion, meta };
+      }
+      const restored = await systemRepo.updateResource(resourceToRestore);
+
+      expect(restored.name?.[0]?.family).toStrictEqual('Smith');
+      expect(restored.meta?.deleted).toBeUndefined();
+
+      const readResult = await systemRepo.readResource('Patient', patient.id);
+      expect(readResult.id).toStrictEqual(patient.id);
+
+      const searchResult = await systemRepo.search({
+        resourceType: 'Patient',
+        filters: [{ code: '_id', operator: Operator.EQUALS, value: patient.id }],
+      });
+      expect(searchResult.entry?.length).toBe(1);
+
+      const historyAfterRestore = await systemRepo.readHistory('Patient', patient.id);
+      expect(historyAfterRestore.entry?.length).toBe(3);
     }));
 
   test('Delete Binary', () =>
@@ -764,7 +1470,7 @@ describe('FHIR Repo', () => {
 
     try {
       await repo.reindexResource('Practitioner', randomUUID());
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       expect(isOk(err as OperationOutcome)).toBe(false);
     }
@@ -775,10 +1481,8 @@ describe('FHIR Repo', () => {
     });
 
     try {
-      await repo.withTransaction(async (conn) => {
-        await repo.reindexResources(conn, [patient]);
-      });
-      fail('Expected error');
+      await repo.reindexResources([patient]);
+      expect.fail('Expected error');
     } catch (err) {
       expect(isOk(err as OperationOutcome)).toBe(false);
     }
@@ -787,10 +1491,19 @@ describe('FHIR Repo', () => {
   test('Reindex resource not found', async () => {
     try {
       await systemRepo.reindexResource('Practitioner', randomUUID());
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       expect(isOk(err as OperationOutcome)).toBe(false);
     }
+  });
+
+  test('Reindex mixed resource types not allowed', async () => {
+    await expect(() =>
+      systemRepo.reindexResources([
+        { resourceType: 'Patient', id: randomUUID() },
+        { resourceType: 'Practitioner', id: randomUUID() },
+      ])
+    ).rejects.toThrow('All resources must be of the same type');
   });
 
   test('Reindex resource errors logged', async () => {
@@ -801,17 +1514,13 @@ describe('FHIR Repo', () => {
     });
 
     // rely on Patient having a search parameter with token-column strategy
-    const buildTokenColumnsSpy = jest.spyOn(tokenColumnModule, 'buildTokenColumns').mockImplementation(() => {
+    const buildTokenColumnsSpy = vi.spyOn(tokenColumnModule, 'buildTokenColumns').mockImplementation(() => {
       throw new Error('test error');
     });
     const logger = getLogger();
-    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
 
-    await expect(
-      systemRepo.withTransaction(async (conn) => {
-        await systemRepo.reindexResources(conn, [patient1]);
-      })
-    ).rejects.toThrow('test error');
+    await expect(systemRepo.reindexResources([patient1])).rejects.toThrow('test error');
     expect(errorSpy).toHaveBeenCalledWith('Error building row for resource', {
       resource: 'Patient/' + patient1.id,
       err: expect.any(Error),
@@ -951,13 +1660,28 @@ describe('FHIR Repo', () => {
 
     async function countRows(tableName: string, id: string): Promise<number> {
       const query = new SelectQuery(tableName).column('id').where('id', '=', id);
-      return (await query.execute(systemRepo.getDatabaseClient(DatabaseMode.READER))).length;
+      return (await systemRepo.sqlRead(query, 'Patient')).length;
     }
 
-    async function expectPatientExpunged(patient: WithId<Patient>): Promise<void> {
+    async function expectPatientExpunged(patient: WithId<Patient>, author: Reference): Promise<void> {
       await expect(systemRepo.readResource('Patient', patient.id)).rejects.toThrow();
       expect(await countRows('Patient', patient.id)).toStrictEqual(0);
-      expect(await countRows('Patient_History', patient.id)).toStrictEqual(0);
+      const rows = await systemRepo.sqlRead<{ content: string; versionId: string }>(
+        new SelectQuery('Patient_History').column('content').column('versionId').where('id', '=', patient.id),
+        'Patient'
+      );
+      expect(rows).toHaveLength(1);
+      const tombstone = JSON.parse(rows[0].content);
+      expect(tombstone).toMatchObject({
+        resourceType: 'Patient',
+        id: patient.id,
+        meta: {
+          author,
+          project: patient.meta?.project,
+          deleted: true,
+          tag: [ExpungedHistoryTag],
+        },
+      });
     }
 
     async function expectPatientPresent(patient: WithId<Patient>): Promise<void> {
@@ -966,9 +1690,9 @@ describe('FHIR Repo', () => {
       expect(await countRows('Patient_History', patient.id)).toBeGreaterThan(0);
     }
 
-    async function expectPatientsExpunged(...patients: WithId<Patient>[]): Promise<void> {
+    async function expectPatientsExpunged(author: Reference, ...patients: WithId<Patient>[]): Promise<void> {
       for (const patient of patients) {
-        await expectPatientExpunged(patient);
+        await expectPatientExpunged(patient, author);
       }
     }
 
@@ -981,6 +1705,7 @@ describe('FHIR Repo', () => {
     async function expectExpungeResult(
       expunge: () => Promise<void>,
       forbidden: boolean,
+      author: Reference,
       expunged: WithId<Patient>[],
       present: WithId<Patient>[] = []
     ): Promise<void> {
@@ -989,7 +1714,7 @@ describe('FHIR Repo', () => {
         await expectPatientsPresent(...expunged, ...present);
       } else {
         await expunge();
-        await expectPatientsExpunged(...expunged);
+        await expectPatientsExpunged(author, ...expunged);
         await expectPatientsPresent(...present);
       }
     }
@@ -1004,7 +1729,7 @@ describe('FHIR Repo', () => {
     const expungeAccessCases: ExpungeAccessCase[] = [
       {
         name: 'Super Admin',
-        createRepo: async () => (await createTestProject({ withRepo: true, superAdmin: true })).repo,
+        createRepo: async () => (await getSuperAdminTestProject()).repo,
         canExpungeOtherProject: true,
       },
       {
@@ -1028,6 +1753,7 @@ describe('FHIR Repo', () => {
           await expectExpungeResult(
             () => repo.expungeResource('Patient', patient.id),
             Boolean(forbidden),
+            repo.getAuthor(),
             [patient],
             [untouchedPatient]
           );
@@ -1041,6 +1767,7 @@ describe('FHIR Repo', () => {
           await expectExpungeResult(
             () => repo.expungeResources('Patient', [patient1.id, patient2.id]),
             Boolean(forbidden),
+            repo.getAuthor(),
             [patient1, patient2],
             [untouchedPatient]
           );
@@ -1065,6 +1792,7 @@ describe('FHIR Repo', () => {
           await expectExpungeResult(
             () => repo.expungeResource('Patient', otherProjectPatient.id),
             Boolean(forbidden),
+            repo.getAuthor(),
             expungedPatients,
             presentPatients
           );
@@ -1089,11 +1817,116 @@ describe('FHIR Repo', () => {
           await expectExpungeResult(
             () => repo.expungeResources('Patient', [ownPatient.id, otherProjectPatient.id]),
             Boolean(forbidden),
+            repo.getAuthor(),
             expungedPatients,
             presentPatients
           );
         }));
     });
+
+    test('Expunged tombstone has gone semantics after the resource ID is recreated', () =>
+      withTestContext(async () => {
+        const patient = await createPatient(systemRepo);
+        await systemRepo.expungeResource('Patient', patient.id);
+        const rows = await systemRepo.sqlRead<{ versionId: string }>(
+          new SelectQuery('Patient_History').column('versionId').where('id', '=', patient.id),
+          'Patient'
+        );
+
+        await systemRepo.createResource<Patient>({ resourceType: 'Patient', id: patient.id }, { assignedId: true });
+
+        const history = await systemRepo.readHistory('Patient', patient.id);
+        const tombstoneEntry = history.entry?.find((entry) => entry.request?.method === 'DELETE');
+        expect(tombstoneEntry).toMatchObject({
+          request: { method: 'DELETE', url: `Patient/${patient.id}` },
+          response: {
+            status: '410',
+            outcome: { issue: [{ details: { text: expect.stringMatching(/^Deleted on /) } }] },
+          },
+        });
+        expect(tombstoneEntry?.resource).toBeUndefined();
+
+        try {
+          await systemRepo.readVersion('Patient', patient.id, rows[0].versionId);
+          expect.fail('Expected error');
+        } catch (err) {
+          expect(isGone((err as OperationOutcomeError).outcome)).toBe(true);
+        }
+      }));
+
+    test('Expunge Binary deletes the stored object for every version', () =>
+      withTestContext(async () => {
+        const storage = getBinaryStorage();
+        const deleteFile = vi.spyOn(storage, 'deleteFile');
+
+        try {
+          // Each write stores its own object, so a two-version Binary has two stored objects.
+          const created = await systemRepo.createResource<Binary>({
+            resourceType: 'Binary',
+            contentType: 'text/plain',
+            data: Buffer.from('expunge me').toString('base64'),
+          });
+          const updated = await systemRepo.updateResource<Binary>({
+            ...created,
+            data: Buffer.from('expunge me too').toString('base64'),
+          });
+
+          const firstKey = getBinaryStorageKey(created.id, created.meta?.versionId);
+          const secondKey = getBinaryStorageKey(updated.id, updated.meta?.versionId);
+          expect(firstKey).not.toStrictEqual(secondKey);
+          await expect(storage.readFile(firstKey)).resolves.toBeDefined();
+          await expect(storage.readFile(secondKey)).resolves.toBeDefined();
+
+          await systemRepo.expungeResource('Binary', created.id);
+
+          const deletedKeys = deleteFile.mock.calls.map(([key]) => key);
+          expect(deletedKeys).toContain(firstKey);
+          expect(deletedKeys).toContain(secondKey);
+          await expect(storage.readFile(firstKey)).rejects.toThrow();
+          await expect(storage.readFile(secondKey)).rejects.toThrow();
+        } finally {
+          deleteFile.mockRestore();
+        }
+      }));
+
+    test('Expunge non-Binary does not touch binary storage', () =>
+      withTestContext(async () => {
+        const deleteFile = vi.spyOn(getBinaryStorage(), 'deleteFile');
+        try {
+          const patient = await createPatient(systemRepo);
+          await systemRepo.expungeResource('Patient', patient.id);
+          expect(deleteFile).not.toHaveBeenCalled();
+        } finally {
+          deleteFile.mockRestore();
+        }
+      }));
+
+    test('Super admin can expunge AuditEvent', () =>
+      withTestContext(async () => {
+        const target = await systemRepo.createResource<AuditEvent>({
+          resourceType: 'AuditEvent',
+          type: { system: 'http://terminology.hl7.org/CodeSystem/audit-event-type', code: 'rest' },
+          recorded: new Date().toISOString(),
+          agent: [{ requestor: true, who: { reference: 'Practitioner/' + randomUUID() } }],
+          source: { observer: { identifier: { value: 'test' } } },
+        });
+        await systemRepo.expungeResource('AuditEvent', target.id);
+        await expect(systemRepo.readResource('AuditEvent', target.id)).rejects.toThrow();
+      }));
+
+    test('Project admin can expunge AuditEvent', () =>
+      withTestContext(async () => {
+        const { repo } = await createTestProject({ withRepo: true, membership: { admin: true } });
+        const target = await repo.createResource<AuditEvent>({
+          resourceType: 'AuditEvent',
+          type: { system: 'http://terminology.hl7.org/CodeSystem/audit-event-type', code: 'rest' },
+          recorded: new Date().toISOString(),
+          agent: [{ requestor: true, who: { reference: 'Practitioner/' + randomUUID() } }],
+          source: { observer: { identifier: { value: 'test' } } },
+        });
+        await repo.expungeResource('AuditEvent', target.id);
+        await expect(repo.readResource('AuditEvent', target.id)).rejects.toThrow();
+      }));
   });
 
   test('Expunge too many IDs', async () => {
@@ -1232,8 +2065,9 @@ describe('FHIR Repo', () => {
 
   test('Conditional reference resolution', async () =>
     withTestContext(async () => {
+      const { repo } = await createTestProject({ withRepo: true, membership: { admin: true } });
       const practitionerIdentifier = randomUUID();
-      const practitioner = await systemRepo.createResource<Practitioner>({
+      const practitioner = await repo.createResource<Practitioner>({
         resourceType: 'Practitioner',
         identifier: [{ system: 'http://hl7.org.fhir/sid/us-npi', value: practitionerIdentifier }],
       });
@@ -1241,7 +2075,7 @@ describe('FHIR Repo', () => {
         reference: 'Practitioner?identifier=http://hl7.org.fhir/sid/us-npi|' + practitionerIdentifier,
       };
 
-      const patient = await systemRepo.createResource<Patient>({
+      const patient = await repo.createResource<Patient>({
         resourceType: 'Patient',
         meta: { account: conditionalReference },
         generalPractitioner: [conditionalReference],
@@ -1262,17 +2096,17 @@ describe('FHIR Repo', () => {
           { reference: 'Practitioner?identifier=http://hl7.org.fhir/sid/us-npi|' + practitionerIdentifier },
         ],
       };
-      await expect(systemRepo.createResource(patient)).rejects.toThrow(/did not match any resources/);
+      await expect(testProjectRepo.createResource(patient)).rejects.toThrow(/did not match any resources/);
     }));
 
   test('Conditional reference resolution multiple matches', async () =>
     withTestContext(async () => {
       const practitionerIdentifier = randomUUID();
-      await systemRepo.createResource<Practitioner>({
+      await testProjectRepo.createResource<Practitioner>({
         resourceType: 'Practitioner',
         identifier: [{ system: 'http://hl7.org.fhir/sid/us-npi', value: practitionerIdentifier }],
       });
-      await systemRepo.createResource<Practitioner>({
+      await testProjectRepo.createResource<Practitioner>({
         resourceType: 'Practitioner',
         identifier: [{ system: 'http://hl7.org.fhir/sid/us-npi', value: practitionerIdentifier }],
       });
@@ -1283,7 +2117,26 @@ describe('FHIR Repo', () => {
           { reference: 'Practitioner?identifier=http://hl7.org.fhir/sid/us-npi|' + practitionerIdentifier },
         ],
       };
-      await expect(systemRepo.createResource(patient)).rejects.toThrow();
+      await expect(testProjectRepo.createResource(patient)).rejects.toThrow(/matched multiple resources/);
+    }));
+
+  test('Conditional reference resolution requires a project', async () =>
+    withTestContext(async () => {
+      const practitionerIdentifier = randomUUID();
+      await testProjectRepo.createResource<Practitioner>({
+        resourceType: 'Practitioner',
+        identifier: [{ system: 'http://hl7.org.fhir/sid/us-npi', value: practitionerIdentifier }],
+      });
+
+      const patient: Patient = {
+        resourceType: 'Patient',
+        meta: { project: testProject.id },
+        generalPractitioner: [
+          { reference: 'Practitioner?identifier=http://hl7.org.fhir/sid/us-npi|' + practitionerIdentifier },
+        ],
+      };
+      await expect(systemRepo.createResource(patient)).rejects.toThrow(/is not allowed/);
+      await expect(testProjectRepo.createResource(patient)).resolves.toBeDefined();
     }));
 
   test('Conditional reference replaced before validation', async () =>
@@ -1293,7 +2146,7 @@ describe('FHIR Repo', () => {
         resourceType: 'Patient',
         identifier: [{ value: mrn }],
       };
-      await systemRepo.createResource(patient);
+      await testProjectRepo.createResource(patient);
 
       const serviceRequest = {
         resourceType: 'ServiceRequest',
@@ -1325,7 +2178,9 @@ describe('FHIR Repo', () => {
           },
         ],
       } as unknown as ServiceRequest;
-      await expect(systemRepo.createResource(serviceRequest)).rejects.toThrow(/^Expected single .*?performerType\)$/);
+      await expect(testProjectRepo.createResource(serviceRequest)).rejects.toThrow(
+        /^Expected single .*?performerType\)$/
+      );
     }));
 
   test('Prevents setting Project compartments', async () =>
@@ -1345,10 +2200,9 @@ describe('FHIR Repo', () => {
       expect(results).toHaveLength(0);
     }));
 
-  async function getProjectIdColumn(id: string): Promise<string | null> {
-    const projectIdQuery = new SelectQuery('User').column('projectId').where('id', '=', id);
-    const client = systemRepo.getDatabaseClient(DatabaseMode.WRITER);
-    return (await projectIdQuery.execute(client))[0].projectId;
+  async function getProjectIdColumn(resourceType: ResourceType, id: string): Promise<string | null> {
+    const projectIdQuery = new SelectQuery(resourceType).column('projectId').where('id', '=', id);
+    return (await systemRepo.sqlRead(projectIdQuery, resourceType, { mode: DatabaseMode.WRITER }))[0].projectId;
   }
 
   test('Super admin can edit User.meta.project', async () =>
@@ -1363,7 +2217,7 @@ describe('FHIR Repo', () => {
         lastName: randomUUID(),
       });
       expect(user1.meta?.project).toStrictEqual(project.id);
-      expect(await getProjectIdColumn(user1.id)).toStrictEqual(project.id);
+      expect(await getProjectIdColumn('User', user1.id)).toStrictEqual(project.id);
 
       // Try to change the project as the normal user
       // Should silently fail, and preserve the meta.project
@@ -1372,7 +2226,7 @@ describe('FHIR Repo', () => {
         meta: { project: undefined },
       });
       expect(user2.meta?.project).toStrictEqual(project.id);
-      expect(await getProjectIdColumn(user2.id)).toStrictEqual(project.id);
+      expect(await getProjectIdColumn('User', user2.id)).toStrictEqual(project.id);
 
       // Now try to change the project as the super admin
       // Should succeed
@@ -1381,604 +2235,33 @@ describe('FHIR Repo', () => {
         meta: { project: undefined },
       });
       expect(user3.meta?.project).toBeUndefined();
-      expect(await getProjectIdColumn(user3.id)).toStrictEqual(systemResourceProjectId);
+      expect(await getProjectIdColumn('User', user3.id)).toStrictEqual(systemResourceProjectId);
     }));
 
-  test('Retry after create should not execute post-commit hooks from rollback', () =>
-    withTestContext(async () => {
-      const { repo } = await createTestProject({ withRepo: true });
-      const addBackgroundJobsSpy = jest.spyOn(workersModule, 'addBackgroundJobs');
-      const patients: WithId<Patient>[] = [];
-      let shouldError = true;
-
-      const createdPatient = await repo.withTransaction(async () => {
-        const patient = await repo.createResource<Patient>({ resourceType: 'Patient' });
-        patients.push(patient);
-
-        if (shouldError) {
-          shouldError = false;
-          throw Object.assign(new Error('serialization failure'), { code: PostgresError.SerializationFailure });
-        }
-
-        return patient;
-      });
-
-      expect(patients).toHaveLength(2);
-      expect(createdPatient).toEqual(patients[1]);
-      expect(addBackgroundJobsSpy).toHaveBeenCalledTimes(1);
-      expect(addBackgroundJobsSpy).toHaveBeenCalledWith(
-        {
-          resourceType: 'Patient',
-          id: createdPatient.id,
-          meta: expect.any(Object),
-        },
-        undefined,
-        expect.any(Object)
-      );
-
-      await expect(repo.readResource('Patient', patients[0].id)).rejects.toMatchObject(
-        new OperationOutcomeError(notFound)
-      );
-
-      addBackgroundJobsSpy.mockRestore();
-    }));
-
-  test('Patch post-commit stores full resource in cache', async () =>
-    withTestContext(async () => {
-      const { project, repo, login, membership } = await createTestProject({
-        withRepo: true,
-        withAccessToken: true,
-        withClient: true,
-        extendedMode: false,
-      });
-      const extendedRepo = await getRepoForLogin(
-        { login, project, membership, userConfig: {} as UserConfiguration },
-        true
-      );
-
-      const patient = await repo.createResource<Patient>({ resourceType: 'Patient' });
-      expect(patient.meta?.project).toBeUndefined();
-      expect(patient.gender).toBeUndefined();
-
-      const updatedPatient = await repo.patchResource<Patient>('Patient', patient.id, [
-        { op: 'add', path: '/gender', value: 'unknown' },
-      ]);
-      expect(updatedPatient.meta?.project).toBeUndefined();
-      expect(updatedPatient.gender).toStrictEqual('unknown');
-
-      const cachedPatient = await extendedRepo.readResource<Patient>('Patient', patient.id);
-      expect(cachedPatient.meta?.project).toStrictEqual(project.id);
-      expect(cachedPatient.gender).toStrictEqual('unknown');
-    }));
-
-  test('Retry executes post-commit hook once from outer transaction', async () => {
-    const repo = systemRepo;
-    const postCommit = jest.fn();
-    let shouldError = true;
-
-    await repo.withTransaction(async () => {
-      await repo.postCommit(postCommit);
-
-      await repo.withTransaction(async () => {
-        if (shouldError) {
-          shouldError = false;
-          throw Object.assign(new Error('serialization failure'), { code: PostgresError.SerializationFailure });
-        }
-      });
+  test('Super admin can edit Subscription.meta.project', async () => {
+    const sub1 = await testProjectRepo.createResource<Subscription>({
+      resourceType: 'Subscription',
+      status: 'active',
+      reason: 'testing',
+      criteria: `NutritionOrder?identifier=${randomUUID()}`,
+      channel: { type: 'rest-hook', endpoint: 'https://example.com/hook' },
     });
+    expect(sub1.meta?.project).toStrictEqual(testProject.id);
+    expect(await getProjectIdColumn('Subscription', sub1.id)).toStrictEqual(testProject.id);
 
-    expect(postCommit).toHaveBeenCalledTimes(1);
-  });
-
-  test('Retry should not execute post-commit hook from rollback', async () => {
-    const repo = systemRepo;
-    const postCommit = jest.fn();
-
-    await repo.withTransaction(async () => {
-      try {
-        await repo.withTransaction(async () => {
-          await repo.postCommit(postCommit);
-          throw Object.assign(new Error('serialization failure'), { code: PostgresError.SerializationFailure });
-        });
-      } catch {
-        // Ignore error
-      }
+    const sub2 = await testProjectRepo.updateResource<Subscription>({
+      ...sub1,
+      meta: { project: undefined },
     });
+    expect(sub2.meta?.project).toStrictEqual(testProject.id);
+    expect(await getProjectIdColumn('Subscription', sub2.id)).toStrictEqual(testProject.id);
 
-    expect(postCommit).toHaveBeenCalledTimes(0);
-  });
-
-  test('withTransaction releases connection when rollback fails on a dead backend', async () => {
-    const { repo } = await createTestProject({ withRepo: true });
-
-    const warnSpy = jest.spyOn(getLogger(), 'warn').mockImplementation(() => {});
-    const errorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-    let querySpy: jest.SpyInstance | undefined;
-    let releaseSpy: jest.SpyInstance | undefined;
-
-    await expect(
-      repo.withTransaction(async (client) => {
-        querySpy = jest.spyOn(client, 'query').mockImplementation(() => {
-          // Simulates a session killed by idle_in_transaction_session_timeout: every query
-          // issued on the client — including the ROLLBACK the error handler sends — rejects.
-          const terminationErr = Object.assign(new Error('terminating connection due to idle-in-transaction timeout'), {
-            code: '57P01',
-          });
-          throw terminationErr;
-        });
-        releaseSpy = jest.spyOn(client, 'release');
-        await client.query('SELECT 1');
-      })
-    ).rejects.toThrow('terminating connection due to idle-in-transaction timeout');
-
-    if (!querySpy) {
-      throw new Error('querySpy is undefined');
-    }
-    if (!releaseSpy) {
-      throw new Error('releaseSpy is undefined');
-    }
-
-    // Bookkeeping must be fully reset so the repo is safe for future use
-    expect((repo as any).connection.transactionDepth).toBe(0);
-    expect((repo as any).connection.conn).toBeUndefined();
-
-    // Dead client must be released with a truthy err so pg-pool discards it
-    expect(releaseSpy).toHaveBeenCalledTimes(1);
-    expect(releaseSpy?.mock.calls[0][0]).toBeDefined();
-
-    // The rollback failure should be logged, not thrown
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Error rolling back transaction',
-      expect.objectContaining({
-        err: expect.stringContaining('terminating connection'),
-      })
-    );
-
-    querySpy.mockRestore();
-    releaseSpy.mockRestore();
-    warnSpy.mockRestore();
-    errorSpy.mockRestore();
-  });
-
-  test('withStatementTimeout pins connection and discards it after callback', async () => {
-    const { repo } = await createTestProject({ withRepo: true });
-    let releaseSpy: jest.SpyInstance | undefined;
-
-    await repo.withStatementTimeout({ timeoutMs: 0 }, async (client) => {
-      releaseSpy = jest.spyOn(client, 'release');
-
-      await repo.withTransaction(async (txClient) => {
-        expect(txClient).toBe(client);
-      });
-
-      expect(releaseSpy).not.toHaveBeenCalled();
+    const sub3 = await systemRepo.updateResource<Subscription>({
+      ...sub2,
+      meta: { project: undefined },
     });
-
-    expect(releaseSpy).toHaveBeenCalledWith(true);
-    releaseSpy?.mockRestore();
-  });
-
-  test('withStatementTimeout rejects borrowed repository connections', async () => {
-    const { repo } = await createTestProject({ withRepo: true });
-
-    await repo.withTransaction(async () => {
-      await expect(repo.getSystemRepo().withStatementTimeout({ timeoutMs: 0 }, async () => undefined)).rejects.toThrow(
-        'borrowed repository connection'
-      );
-    });
-  });
-
-  test('withStatementTimeout rejects active transactions', async () => {
-    const { repo } = await createTestProject({ withRepo: true });
-
-    await repo.withTransaction(async () => {
-      await expect(repo.withStatementTimeout({ timeoutMs: 0 }, async () => undefined)).rejects.toThrow(
-        'active transaction'
-      );
-    });
-  });
-
-  test('withStatementTimeout prevents writer operations on a pinned reader connection', async () => {
-    const { repo } = await createTestProject({ withRepo: true });
-    const errorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-
-    try {
-      await expect(
-        repo.withStatementTimeout({ timeoutMs: 0, mode: DatabaseMode.READER }, async () => {
-          // The timeout wrapper pins one physical reader client. A nested transaction
-          // must not silently reuse that reader client for writer work.
-          await repo.withTransaction(async () => undefined);
-        })
-      ).rejects.toThrow('reader database connection');
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  test('borrowed repository connections do not reacquire clients after forced release', async () => {
-    const rollbackError = new Error('rollback failed');
-    const client = {
-      query: jest.fn(async (query: string) => {
-        if (query === 'ROLLBACK') {
-          throw rollbackError;
-        }
-        return { rows: [] };
-      }),
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-    const warnSpy = jest.spyOn(getLogger(), 'warn').mockImplementation(() => {});
-    const errorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-
-    try {
-      await expect(repo.withTransaction(async () => Promise.reject(new Error('work failed')))).rejects.toThrow(
-        'work failed'
-      );
-
-      // The repository only borrowed this PoolClient, so it drops its local reference
-      // after the fatal rollback path but never releases a client it does not own.
-      expect(client.release).not.toHaveBeenCalled();
-
-      await expect(repo.withTransaction(async () => undefined)).rejects.toThrow(
-        'Borrowed repository connection is no longer available'
-      );
-    } finally {
-      warnSpy.mockRestore();
-      errorSpy.mockRestore();
-    }
-  });
-
-  test('withTransaction does not publish transaction state when BEGIN fails', async () => {
-    const beginError = new Error('begin failed');
-    const client = {
-      query: jest.fn(async () => Promise.reject(beginError)),
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-    const errorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-
-    try {
-      await expect(repo.withTransaction(async () => undefined)).rejects.toThrow('begin failed');
-
-      // BEGIN never succeeded, so the in-memory state must not claim an active
-      // transaction or hold callback frames for one.
-      expect((repo as any).connection.transactionDepth).toBe(0);
-      expect((repo as any).connection.callbackStack).toHaveLength(0);
-      expect((repo as any).connection.hasConnection()).toBe(false);
-      expect(client.release).not.toHaveBeenCalled();
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  test('withTransaction rejects nested isolation upgrades', async () => {
-    const query = jest.fn(async (_sql: string) => ({ rows: [] }));
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-
-    await repo.withTransaction(async () => {
-      await expect(repo.withTransaction(async () => undefined, { serializable: true })).rejects.toThrow(
-        'Cannot start SERIALIZABLE transaction inside active REPEATABLE READ transaction'
-      );
-    });
-
-    expect(query.mock.calls.map(([sql]) => sql)).toStrictEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ', 'COMMIT']);
-  });
-
-  test('withTransaction allows nested calls at a weaker isolation level', async () => {
-    const query = jest.fn(async (_sql: string) => ({ rows: [] }));
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-
-    await repo.withTransaction(
-      async () => {
-        await repo.withTransaction(async () => undefined);
-      },
-      { serializable: true }
-    );
-
-    expect(query.mock.calls.map(([sql]) => sql)).toStrictEqual([
-      'BEGIN ISOLATION LEVEL SERIALIZABLE',
-      'SAVEPOINT sp2',
-      'RELEASE SAVEPOINT sp2',
-      'COMMIT',
-    ]);
-  });
-
-  test('withTransactionStateLock serializes concurrent transaction begins', async () => {
-    const beginIssued = Promise.withResolvers<undefined>();
-    const allowBegin = Promise.withResolvers<undefined>();
-    const finishFirstTransaction = Promise.withResolvers<undefined>();
-    const secondCallbackStarted = Promise.withResolvers<undefined>();
-    const queries: string[] = [];
-    let beginCount = 0;
-    const query = jest.fn(async (sql: string) => {
-      queries.push(sql);
-      if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ' && ++beginCount === 1) {
-        // Pause the first BEGIN before beginTransaction can publish transactionDepth = 1.
-        beginIssued.resolve(undefined);
-        await allowBegin.promise;
-      }
-      return { rows: [] };
-    });
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-
-    const tx1 = repo.withTransaction(async () => {
-      await finishFirstTransaction.promise;
-    });
-    await beginIssued.promise;
-
-    // Start a second transaction while the first transaction is suspended in BEGIN. Without the state
-    // lock, this second call can observe transactionDepth = 0 and incorrectly issue another BEGIN.
-    const tx2 = repo.withTransaction(async () => {
-      secondCallbackStarted.resolve(undefined);
-    });
-    // Let the second transaction run any queued promise continuations. If it is not blocked by the
-    // lock, it will append its own SQL before this assertion.
-    await allowPendingMicrotasks();
-
-    // The second begin must wait until the first BEGIN has completed and published transactionDepth.
-    expect(queries).toStrictEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ']);
-
-    allowBegin.resolve(undefined);
-    await secondCallbackStarted.promise;
-    finishFirstTransaction.resolve(undefined);
-    await Promise.all([tx1, tx2]);
-
-    expect(queries).toStrictEqual([
-      'BEGIN ISOLATION LEVEL REPEATABLE READ',
-      'SAVEPOINT sp2',
-      'RELEASE SAVEPOINT sp2',
-      'COMMIT',
-    ]);
-  });
-
-  test('withTransactionStateLock serializes concurrent transaction commits', async () => {
-    const firstStarted = Promise.withResolvers<undefined>();
-    const secondStarted = Promise.withResolvers<undefined>();
-    const finishTransactions = Promise.withResolvers<undefined>();
-    const releaseSavepointIssued = Promise.withResolvers<undefined>();
-    const allowReleaseSavepoint = Promise.withResolvers<undefined>();
-    const queries: string[] = [];
-    let releaseSavepointCount = 0;
-    const query = jest.fn(async (sql: string) => {
-      queries.push(sql);
-      if (sql === 'RELEASE SAVEPOINT sp2' && ++releaseSavepointCount === 1) {
-        // Hold the inner commit in the database call before transactionDepth is decremented.
-        releaseSavepointIssued.resolve(undefined);
-        await allowReleaseSavepoint.promise;
-      }
-      return { rows: [] };
-    });
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-
-    const tx1 = repo.withTransaction(async () => {
-      firstStarted.resolve(undefined);
-      await secondStarted.promise;
-      await finishTransactions.promise;
-    });
-    await firstStarted.promise;
-
-    const tx2 = repo.withTransaction(async () => {
-      secondStarted.resolve(undefined);
-      await finishTransactions.promise;
-    });
-    await secondStarted.promise;
-
-    expect(queries).toStrictEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ', 'SAVEPOINT sp2']);
-    finishTransactions.resolve(undefined);
-    await releaseSavepointIssued.promise;
-    // Both transaction callbacks have finished. Yield so the second commit path can attempt to run;
-    // it must not issue COMMIT until the first RELEASE SAVEPOINT has decremented transactionDepth.
-    await allowPendingMicrotasks();
-
-    // The other commit path must wait until transactionDepth is decremented after RELEASE SAVEPOINT.
-    expect(queries).toStrictEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ', 'SAVEPOINT sp2', 'RELEASE SAVEPOINT sp2']);
-
-    allowReleaseSavepoint.resolve(undefined);
-    await Promise.all([tx1, tx2]);
-
-    expect(queries).toStrictEqual([
-      'BEGIN ISOLATION LEVEL REPEATABLE READ',
-      'SAVEPOINT sp2',
-      'RELEASE SAVEPOINT sp2',
-      'COMMIT',
-    ]);
-  });
-
-  test('withTransactionStateLock serializes concurrent transaction rollbacks', async () => {
-    const firstStarted = Promise.withResolvers<undefined>();
-    const secondStarted = Promise.withResolvers<undefined>();
-    const failTransactions = Promise.withResolvers<undefined>();
-    const rollbackSavepointIssued = Promise.withResolvers<undefined>();
-    const allowRollbackSavepoint = Promise.withResolvers<undefined>();
-    const queries: string[] = [];
-    let rollbackSavepointCount = 0;
-    const query = jest.fn(async (sql: string) => {
-      queries.push(sql);
-      if (sql === 'ROLLBACK TO SAVEPOINT sp2' && ++rollbackSavepointCount === 1) {
-        // Hold the inner rollback in the database call before transactionDepth is decremented.
-        rollbackSavepointIssued.resolve(undefined);
-        await allowRollbackSavepoint.promise;
-      }
-      return { rows: [] };
-    });
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-    const errorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-
-    try {
-      const tx1 = repo
-        .withTransaction(async () => {
-          firstStarted.resolve(undefined);
-          await secondStarted.promise;
-          await failTransactions.promise;
-          throw new Error('first rollback');
-        })
-        .catch((err) => err);
-      await firstStarted.promise;
-
-      const tx2 = repo
-        .withTransaction(async () => {
-          secondStarted.resolve(undefined);
-          await failTransactions.promise;
-          throw new Error('second rollback');
-        })
-        .catch((err) => err);
-      await secondStarted.promise;
-
-      expect(queries).toStrictEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ', 'SAVEPOINT sp2']);
-      failTransactions.resolve(undefined);
-      await rollbackSavepointIssued.promise;
-      // Both transaction callbacks have failed. Yield so the second rollback path can attempt to run;
-      // it must not issue ROLLBACK until the savepoint rollback has updated transactionDepth.
-      await allowPendingMicrotasks();
-
-      // The other rollback path must wait until transactionDepth is decremented after ROLLBACK TO SAVEPOINT.
-      expect(queries).toStrictEqual([
-        'BEGIN ISOLATION LEVEL REPEATABLE READ',
-        'SAVEPOINT sp2',
-        'ROLLBACK TO SAVEPOINT sp2',
-      ]);
-
-      allowRollbackSavepoint.resolve(undefined);
-      const results = await Promise.all([tx1, tx2]);
-
-      expect(results).toEqual([expect.any(Error), expect.any(Error)]);
-      expect(queries).toStrictEqual([
-        'BEGIN ISOLATION LEVEL REPEATABLE READ',
-        'SAVEPOINT sp2',
-        'ROLLBACK TO SAVEPOINT sp2',
-        'ROLLBACK',
-      ]);
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  test('processing pre-commit callbacks does not deadlock a transaction', async () => {
-    const queries: string[] = [];
-    const query = jest.fn(async (sql: string) => {
-      queries.push(sql);
-      return { rows: [] };
-    });
-    const client = {
-      query,
-      release: jest.fn(),
-    } as unknown as PoolClient;
-    const repo = getShardSystemRepo(
-      'test-shard',
-      RepositoryConnection.borrowClient(client, { mode: DatabaseMode.WRITER })
-    );
-
-    const result = await Promise.race([
-      repo
-        .withTransaction(async () => {
-          await repo.preCommit(async () => {
-            // Pre-commit callbacks are allowed to start their own nested transaction.
-            // If the outer commit held transactionStateLock while running callbacks, this nested
-            // transaction would wait for the lock while the outer commit waited for the callback.
-            await repo.withTransaction(async () => undefined);
-          });
-        })
-        .then(() => 'completed'),
-      new Promise((resolve) => {
-        // The broken implementation deadlocks, so the race gives the test a bounded failure mode.
-        setTimeout(() => resolve('timed out'), 100);
-      }),
-    ]);
-
-    expect(result).toBe('completed');
-    expect(queries).toStrictEqual([
-      'BEGIN ISOLATION LEVEL REPEATABLE READ',
-      'SAVEPOINT sp2',
-      'RELEASE SAVEPOINT sp2',
-      'COMMIT',
-    ]);
-  });
-
-  test.each(['commit', 'rollback'])('Post-commit handling on %s', async (mode) => {
-    const repo = systemRepo;
-    const loggerErrorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
-    const finalPostCommit = jest.fn();
-
-    const error = new Error('Post-commit hook failed');
-    const promise = repo.withTransaction(async () => {
-      await repo.postCommit(async () => {
-        throw new Error('Post-commit hook failed');
-      });
-      await repo.postCommit(async () => {
-        // eslint-disable-next-line no-throw-literal
-        throw 'Post-commit hook failed with string';
-      });
-      await repo.postCommit(finalPostCommit);
-      if (mode === 'rollback') {
-        throw new Error('Transaction failed');
-      }
-    });
-
-    if (mode === 'commit') {
-      await promise;
-      expect(finalPostCommit).toHaveBeenCalled();
-      expect(loggerErrorSpy).toHaveBeenCalledTimes(2);
-      expect(loggerErrorSpy).toHaveBeenCalledWith(expect.any(String), error);
-      expect(loggerErrorSpy).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({
-          err: 'Post-commit hook failed with string',
-        })
-      );
-    } else {
-      await expect(promise).rejects.toThrow('Transaction failed');
-      expect(finalPostCommit).not.toHaveBeenCalled();
-      expect(loggerErrorSpy).toHaveBeenCalledTimes(1);
-      expect(loggerErrorSpy).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({
-          error: 'Transaction failed',
-        })
-      );
-    }
-
-    loggerErrorSpy.mockRestore();
+    expect(sub3.meta?.project).toBeUndefined();
+    expect(await getProjectIdColumn('Subscription', sub3.id)).toStrictEqual(systemResourceProjectId);
   });
 
   test('Handles resources with many entries stored in lookup table', async () =>
@@ -1997,19 +2280,31 @@ describe('FHIR Repo', () => {
         patient.link?.push({ type: 'seealso', other: { reference: 'Patient/' + randomUUID() } });
       }
 
-      await repo.withTransaction(async (client) => {
-        const querySpy = jest.spyOn(client, 'query');
-        await repo.createResource(patient);
-        const calls = querySpy.mock.calls;
-        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient"'))).toHaveLength(1);
-        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_History"'))).toHaveLength(1);
-        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_References"')).length).toBeGreaterThanOrEqual(2);
-        querySpy.mockRestore();
-      });
+      let finishedTransaction = false;
+      await repo.withTransaction(
+        async (txRepo) => {
+          const client = txRepo.getDatabaseClient(repoAccess.sqlWrite('Patient'));
+          const querySpy = spyOnQuery(client);
+          await txRepo.createResource(patient);
+          const calls = querySpy.mock.calls;
+          expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient"'))).toHaveLength(1);
+          expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_History"'))).toHaveLength(1);
+          expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_References"')).length).toBeGreaterThanOrEqual(
+            2
+          );
+          querySpy.mockRestore();
+          finishedTransaction = true;
+        },
+        {
+          resourceTypes: ['Patient'],
+          source: 'repo.test.insertReferenceBatching',
+        }
+      );
+      expect(finishedTransaction).toBe(true);
     }));
 
   test('__version column', async () => {
-    const { repo } = await createTestProject({ withRepo: true, superAdmin: true });
+    const { repo } = await getSuperAdminTestProject();
 
     await withTestContext(async () => {
       const patient = await repo.createResource<Patient>({
@@ -2018,33 +2313,41 @@ describe('FHIR Repo', () => {
       });
 
       const versionQuery = new SelectQuery('Patient').column('__version').where('id', '=', patient.id);
+      const readVersion = async (): Promise<number> =>
+        (await repo.sqlRead(versionQuery, 'Patient', { mode: DatabaseMode.WRITER }))[0].__version;
+      const setVersion = async (version: number): Promise<void> => {
+        await repo.executeRawSql(
+          'UPDATE "Patient" SET __version = $1 WHERE id = $2',
+          [version, patient.id],
+          repoAccess.sqlWrite('Patient')
+        );
+      };
 
-      const client = repo.getDatabaseClient(DatabaseMode.WRITER);
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+      expect(await readVersion()).toStrictEqual(Repository.VERSION);
 
       // Simulate the resource being at an older version
       const OLDER_VERSION = Repository.VERSION - 1;
-      await client.query('UPDATE "Patient" SET __version = $1 WHERE id = $2', [OLDER_VERSION, patient.id]);
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+      await setVersion(OLDER_VERSION);
+      expect(await readVersion()).toStrictEqual(OLDER_VERSION);
 
       // noop update should not change the version
       await repo.updateResource<Patient>(patient);
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+      expect(await readVersion()).toStrictEqual(OLDER_VERSION);
 
       // meaningful update should change the version
       await repo.updateResource<Patient>({
         ...patient,
         name: [{ given: ['Bob'], family: 'Smith' }],
       });
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+      expect(await readVersion()).toStrictEqual(Repository.VERSION);
 
       // Simulate the resource being at an older version
-      await client.query('UPDATE "Patient" SET __version = $1 WHERE id = $2', [OLDER_VERSION, patient.id]);
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+      await setVersion(OLDER_VERSION);
+      expect(await readVersion()).toStrictEqual(OLDER_VERSION);
 
       // reindex SHOULD change the version
       await repo.reindexResource('Patient', patient.id);
-      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+      expect(await readVersion()).toStrictEqual(Repository.VERSION);
     });
   });
 
@@ -2108,10 +2411,7 @@ describe('FHIR Repo', () => {
       });
 
       const projects = await repo.searchResources({ resourceType: 'Project' });
-      expect(projects.length).toStrictEqual(3);
-      expect(projects.map((p) => p.id)).toContain(project.id);
-      expect(projects.map((p) => p.id)).toContain(linkedProject.id);
-      expect(projects.map((p) => p.id)).toContain(r4ProjectId);
+      expect(projects.map((p) => p.id)).toContainExactly([project.id, linkedProject.id, r4ProjectId]);
 
       const patients = await repo.searchResources({ resourceType: 'Patient' });
       expect(patients.length).toStrictEqual(1);
@@ -2119,9 +2419,7 @@ describe('FHIR Repo', () => {
       expect(patients.map((p) => p.id)).not.toContain(linkedPatient.id);
 
       const orgs = await repo.searchResources({ resourceType: 'Organization' });
-      expect(orgs.length).toStrictEqual(2);
-      expect(orgs.map((p) => p.id)).toContain(org.id);
-      expect(orgs.map((p) => p.id)).toContain(linkedOrg.id);
+      expect(orgs.map((p) => p.id)).toContainExactly([org.id, linkedOrg.id]);
 
       // Regression: a non-exported resource in a linked project should not be
       // readable even when it is present in the Redis cache. Previously,
@@ -2162,38 +2460,20 @@ describe('FHIR Repo', () => {
       resourceType: 'Project',
       id: randomUUID(),
     };
-    const context = {
+    const repo = new Repository({
+      routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
       projects: [project],
       author: {
         reference: 'Practitioner/' + randomUUID(),
       },
-    };
-
-    const repo = new Repository(context);
+    });
     const clonedRepo = repo.clone();
 
     // Repository construction mutates the shared context in place, but repeated
     // construction from that context must not append duplicate synthetic projects.
-    expect(context.projects.map((p) => p.id)).toStrictEqual([project.id, r4ProjectId]);
-    expect(repo.getConfig().projects?.filter((p) => p.id === r4ProjectId)).toHaveLength(1);
-    expect(clonedRepo.getConfig().projects?.filter((p) => p.id === r4ProjectId)).toHaveLength(1);
+    expect(repo.getConfig().projects?.map((p) => p.id)).toStrictEqual([project.id, r4ProjectId]);
+    expect(clonedRepo.getConfig().projects?.map((p) => p.id)).toStrictEqual([project.id, r4ProjectId]);
   });
-
-  test('clone does not share the same connection as the original repository', async () =>
-    withTestContext(async () => {
-      const { repo } = await createTestProject({ withRepo: true });
-
-      let checked = false;
-      await repo.withTransaction(async (client) => {
-        // starting a transaction will have pinned a connection to `repo`.
-        // so ensure that cloning after that pinning does not propagate the pinned connection
-        // to the cloned repository.
-        const clonedRepo1 = repo.clone();
-        expect(clonedRepo1.getDatabaseClient(DatabaseMode.WRITER)).not.toBe(client);
-        checked = true;
-      });
-      expect(checked).toBe(true);
-    }));
 });
 
 function shuffleString(s: string): string {
@@ -2206,13 +2486,4 @@ function shuffleString(s: string): string {
     arr[j] = temp;
   }
   return arr.join('');
-}
-
-// Some transaction race tests need to make a negative assertion: a competing async path has had a
-// chance to resume, but it must not issue SQL while the transaction state lock is held.
-async function allowPendingMicrotasks(): Promise<void> {
-  // Yield twice so already-queued promise continuations, and continuations queued by those
-  // continuations, can run far enough to issue SQL if the lock is missing.
-  await Promise.resolve();
-  await Promise.resolve();
 }

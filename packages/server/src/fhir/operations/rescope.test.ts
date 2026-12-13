@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import { ContentType, createReference, Operator } from '@medplum/core';
-import type { Parameters, Project, ProjectMembership, User } from '@medplum/fhirtypes';
+import type { Parameters, Project, ProjectMembership, User, UserSecurityRequest } from '@medplum/fhirtypes';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
@@ -10,16 +10,8 @@ import { inviteUser } from '../../admin/invite';
 import { initApp, shutdownApp } from '../../app';
 import { loadTestConfig } from '../../config/loader';
 import { getAuthTokens, tryLogin } from '../../oauth/utils';
-import { createTestProject } from '../../test.setup';
+import { createTestProject, getSuperAdminAccessToken } from '../../test.setup';
 import { getGlobalSystemRepo } from '../repo';
-
-async function superAdminToken(): Promise<string> {
-  const res = await createTestProject({
-    withAccessToken: true,
-    project: { superAdmin: true },
-  });
-  return res.accessToken;
-}
 
 describe('User/$rescope', () => {
   const app = express();
@@ -60,7 +52,7 @@ describe('User/$rescope', () => {
     const user = await invitedUser('server');
     expect(user.project).toBeUndefined();
 
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
       .set('Authorization', 'Bearer ' + superToken)
@@ -73,7 +65,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(project) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const updated = res.body as User;
     expect(updated.project?.reference).toStrictEqual(`Project/${project.id}`);
     expect(updated.meta?.project).toStrictEqual(project.id);
@@ -83,7 +75,7 @@ describe('User/$rescope', () => {
     const user = await invitedUser('project');
     expect(user.project?.reference).toStrictEqual(`Project/${project.id}`);
 
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
       .set('Authorization', 'Bearer ' + superToken)
@@ -93,7 +85,7 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const updated = res.body as User;
     expect(updated.project).toBeUndefined();
     expect(updated.meta?.project).toBeUndefined();
@@ -111,7 +103,7 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const updated = res.body as User;
     expect(updated.project).toBeUndefined();
 
@@ -120,6 +112,77 @@ describe('User/$rescope', () => {
     const reread = await systemRepo.readResource<User>('User', user.id);
     expect(reread.project).toBeUndefined();
     expect(reread.meta?.project).toBeUndefined();
+  });
+
+  test('Project admin rescopes User in their project to server without extended mode', async () => {
+    const user = await invitedUser('project');
+
+    const res = await request(app)
+      .post(`/fhir/R4/User/${user.id}/$rescope`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send({
+        resourceType: 'Parameters',
+        parameter: [{ name: 'scope', valueCode: 'server' }],
+      } satisfies Parameters);
+    expect(res).toHaveStatus(200);
+    expect((res.body as User).project).toBeUndefined();
+  });
+
+  test('Rescope to server retires open links', async () => {
+    const user = await invitedUser('project');
+    const systemRepo = getGlobalSystemRepo();
+    const searchRequests = (): Promise<UserSecurityRequest[]> =>
+      systemRepo.searchResources<UserSecurityRequest>({
+        resourceType: 'UserSecurityRequest',
+        filters: [{ code: 'user', operator: Operator.EQUALS, value: 'User/' + user.id }],
+      });
+    const before = await searchRequests();
+    expect(before.length).toBeGreaterThan(0);
+    expect(before.every((r) => !r.used)).toBe(true);
+
+    const res = await request(app)
+      .post(`/fhir/R4/User/${user.id}/$rescope`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('X-Medplum', 'extended')
+      .send({
+        resourceType: 'Parameters',
+        parameter: [{ name: 'scope', valueCode: 'server' }],
+      } satisfies Parameters);
+    expect(res).toHaveStatus(200);
+
+    const after = await searchRequests();
+    expect(after.every((r) => r.used)).toBe(true);
+  });
+
+  test('Rescope to server fails when a server-scoped User has the same email', async () => {
+    const email = `user+${randomUUID()}@example.com`;
+    const invite = {
+      email,
+      sendEmail: false,
+      resourceType: 'Practitioner',
+      firstName: 'Test',
+      lastName: 'User',
+    } as const;
+    await inviteUser({ ...invite, project, scope: 'server', forceNewMembership: true });
+    const { user } = await inviteUser({ ...invite, project, scope: 'project', forceNewMembership: true });
+    expect(user.project).toBeDefined();
+
+    const res = await request(app)
+      .post(`/fhir/R4/User/${user.id}/$rescope`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('X-Medplum', 'extended')
+      .send({
+        resourceType: 'Parameters',
+        parameter: [{ name: 'scope', valueCode: 'server' }],
+      } satisfies Parameters);
+    expect(res).toHaveStatus(400);
+    expect(res.body.issue[0].details.text).toBe('A server-scoped User with this email already exists');
+
+    const reread = await getGlobalSystemRepo().readResource<User>('User', user.id);
+    expect(reread.project).toBeDefined();
   });
 
   test('Project admin cannot promote User to project scope', async () => {
@@ -137,7 +200,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(project) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(404);
+    expect(res).toHaveStatus(404);
   });
 
   test('Project admin cannot rescope User from a different project', async () => {
@@ -153,7 +216,7 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(404);
+    expect(res).toHaveStatus(404);
 
     // Verify untouched
     const systemRepo = getGlobalSystemRepo();
@@ -183,7 +246,7 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(403);
+    expect(res).toHaveStatus(403);
   });
 
   test('Project admin attempting project rescope on User in their project returns 403', async () => {
@@ -203,7 +266,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(project) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(403);
+    expect(res).toHaveStatus(403);
   });
 
   describe('Non-admin', () => {
@@ -247,7 +310,7 @@ describe('User/$rescope', () => {
           resourceType: 'Parameters',
           parameter: [{ name: 'scope', valueCode: 'server' }],
         } satisfies Parameters);
-      expect(res.status).toBe(403);
+      expect(res).toHaveStatus(403);
     });
 
     test('cannot rescope to project', async () => {
@@ -263,13 +326,13 @@ describe('User/$rescope', () => {
             { name: 'project', valueReference: createReference(project) },
           ],
         } satisfies Parameters);
-      expect(res.status).toBe(403);
+      expect(res).toHaveStatus(403);
     });
   });
 
   test('Missing project reference for scope=project returns 400', async () => {
     const user = await invitedUser('server');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -280,12 +343,12 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'project' }],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
   });
 
   test('Invalid scope value returns 400', async () => {
     const user = await invitedUser('project');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -296,12 +359,12 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'elsewhere' }],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
   });
 
   test('Already server-scoped returns 400 when rescoping to server', async () => {
     const user = await invitedUser('server');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -312,12 +375,12 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
   });
 
   test('Already in target project returns 400 when rescoping to same project', async () => {
     const user = await invitedUser('project');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -331,7 +394,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(project) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
   });
 
   test('Super admin can move User between projects', async () => {
@@ -348,7 +411,7 @@ describe('User/$rescope', () => {
       await systemRepo.deleteResource('ProjectMembership', m.id);
     }
 
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
       .set('Authorization', 'Bearer ' + superToken)
@@ -361,10 +424,18 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(otherProject) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(200);
+    expect(res).toHaveStatus(200);
     const updated = res.body as User;
     expect(updated.project?.reference).toStrictEqual(`Project/${otherProject.id}`);
     expect(updated.meta?.project).toStrictEqual(otherProject.id);
+
+    // Links issued under the previous project are retired
+    const securityRequests = await systemRepo.searchResources<UserSecurityRequest>({
+      resourceType: 'UserSecurityRequest',
+      filters: [{ code: 'user', operator: Operator.EQUALS, value: `User/${user.id}` }],
+    });
+    expect(securityRequests.length).toBeGreaterThan(0);
+    expect(securityRequests.every((r) => r.used)).toBe(true);
   });
 
   test('Project admin cannot rescope User in a linked project', async () => {
@@ -392,7 +463,7 @@ describe('User/$rescope', () => {
         resourceType: 'Parameters',
         parameter: [{ name: 'scope', valueCode: 'server' }],
       } satisfies Parameters);
-    expect(res.status).toBe(404);
+    expect(res).toHaveStatus(404);
 
     const systemRepo = getGlobalSystemRepo();
     const reread = await systemRepo.readResource<User>('User', user.id);
@@ -406,7 +477,7 @@ describe('User/$rescope', () => {
     { name: 'no slash', reference: 'not-a-reference' },
   ])('Invalid project reference ($name) returns 400', async ({ reference }) => {
     const user = await invitedUser('server');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -420,12 +491,12 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: { reference } },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
   });
 
   test('Target project does not exist returns 404', async () => {
     const user = await invitedUser('server');
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
 
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
@@ -439,7 +510,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: { reference: `Project/${randomUUID()}` } },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(404);
+    expect(res).toHaveStatus(404);
   });
 
   test('Cannot rescope to project when User has membership in another project', async () => {
@@ -447,7 +518,7 @@ describe('User/$rescope', () => {
     // Invite into otherProject so the User has a membership there
     const user = await invitedUser('server', otherProject);
 
-    const superToken = await superAdminToken();
+    const superToken = await getSuperAdminAccessToken();
     const res = await request(app)
       .post(`/fhir/R4/User/${user.id}/$rescope`)
       .set('Authorization', 'Bearer ' + superToken)
@@ -460,7 +531,7 @@ describe('User/$rescope', () => {
           { name: 'project', valueReference: createReference(project) },
         ],
       } satisfies Parameters);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
     expect(JSON.stringify(res.body)).toMatch(/another project/);
   });
 });

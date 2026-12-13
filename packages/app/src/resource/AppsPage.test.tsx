@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
 import { forbidden, OperationOutcomeError } from '@medplum/core';
 import { MockClient } from '@medplum/mock';
@@ -16,14 +15,12 @@ describe('AppsPage', () => {
       render(
         <MedplumProvider medplum={medplum}>
           <MemoryRouter initialEntries={[url]} initialIndex={0}>
-            <MantineProvider>
-              <Notifications />
-              <ErrorBoundary>
-                <Suspense fallback={<Loading />}>
-                  <AppRoutes />
-                </Suspense>
-              </ErrorBoundary>
-            </MantineProvider>
+            <Notifications />
+            <ErrorBoundary>
+              <Suspense fallback={<Loading />}>
+                <AppRoutes />
+              </Suspense>
+            </ErrorBoundary>
           </MemoryRouter>
         </MedplumProvider>
       );
@@ -42,7 +39,7 @@ describe('AppsPage', () => {
   });
 
   test('Patient Smart App Launch', async () => {
-    const mockOpen = jest.fn();
+    const mockOpen = vi.fn();
     window.open = mockOpen;
 
     await setup('/Patient/123/apps');
@@ -60,7 +57,7 @@ describe('AppsPage', () => {
   });
 
   test('Encounter Smart App Launch', async () => {
-    const mockOpen = jest.fn();
+    const mockOpen = vi.fn();
     window.open = mockOpen;
 
     await setup('/Encounter/123/apps');
@@ -80,7 +77,7 @@ describe('AppsPage', () => {
   test('Access denied to ClientApplications', async () => {
     const medplum = new MockClient();
     (medplum as any).originalSearchResources = medplum.searchResources;
-    medplum.searchResources = jest.fn().mockImplementation(async (resourceType, query) => {
+    medplum.searchResources = vi.fn().mockImplementation(async (resourceType, query) => {
       if (resourceType === 'ClientApplication') {
         throw new OperationOutcomeError(forbidden);
       }

@@ -14,6 +14,7 @@ import {
   UCUM,
 } from '@medplum/core';
 import type {
+  AccessPolicyResource,
   ActivityDefinition,
   AllergyIntolerance,
   Appointment,
@@ -21,6 +22,7 @@ import type {
   Binary,
   Bundle,
   BundleEntry,
+  CarePlan,
   CareTeam,
   Coding,
   Communication,
@@ -54,26 +56,27 @@ import type {
 } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import assert from 'node:assert';
+import type { MockInstance } from 'vitest';
 import { initAppServices, shutdownApp } from '../app';
 import { loadTestConfig } from '../config/loader';
-import type { MedplumServerConfig } from '../config/types';
-import { DatabaseMode } from '../database';
+import type { ServerConfig } from '../config/utils';
 import { bundleContains, createTestProject, withTestContext } from '../test.setup';
 import type { SystemRepository } from './repo';
-import { getGlobalSystemRepo, Repository } from './repo';
+import { Repository } from './repo';
+import { repoAccess } from './repository/access-tracker';
+import { getTestProjectSystemRepo } from './repository/test-utils';
 import type { ChainedSearchLink } from './search';
 import { clampEstimateCount, Direction, getCount, parseChainedParameter } from './search';
 import type { TokenColumnSearchParameterImplementation } from './searchparameter';
 import { getSearchParameterImplementation } from './searchparameter';
+import { PLACEHOLDER_SHARD_ID } from './sharding';
 import { SelectQuery } from './sql';
 import { loadStructureDefinitions } from './structure';
-
-jest.mock('hibp');
 
 const SUBSET_TAG: Coding = { system: 'http://hl7.org/fhir/v3/ObservationValue', code: 'SUBSETTED' };
 
 describe.each<Project['features']>([undefined, ['range-search']])('project-scoped Repository w/ %j', (features) => {
-  let config: MedplumServerConfig;
+  let config: ServerConfig;
   let repo: Repository;
   let systemRepo: SystemRepository;
 
@@ -82,9 +85,9 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
     await initAppServices(config);
     const { project } = await createTestProject({ project: { features } });
     repo = new Repository({
+      routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
       strictMode: true,
       projects: [project],
-      currentProject: project,
       author: { reference: 'User/' + randomUUID() },
     });
     systemRepo = repo.getSystemRepo();
@@ -162,7 +165,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
           resourceType: 'Patient',
           offset: 300,
         });
-        fail('Expected error');
+        expect.fail('Expected error');
       } catch (err) {
         expect(normalizeErrorString(err)).toStrictEqual('Search offset exceeds maximum (got 300, max 200)');
       }
@@ -195,10 +198,10 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
   );
 
   describe('getCount', () => {
-    let getDbClientSpy: jest.SpyInstance;
+    let getDbClientSpy: MockInstance;
 
     beforeEach(() => {
-      getDbClientSpy = jest.spyOn(repo, 'getDatabaseClient');
+      getDbClientSpy = vi.spyOn(repo, 'getDatabaseClient');
     });
 
     afterEach(() => {
@@ -1110,6 +1113,66 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(searchResult2.entry?.length).toStrictEqual(0);
     }));
 
+  test.each([
+    [Operator.MISSING, 'false', true],
+    [Operator.MISSING, 'true', false],
+    [Operator.PRESENT, 'true', true],
+    [Operator.PRESENT, 'false', false],
+  ])('Filter by _id with %s=%s', (operator, value, expectedMatch) =>
+    withTestContext(async () => {
+      const family = randomUUID();
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ family }],
+      });
+
+      const result = await repo.search({
+        resourceType: 'Patient',
+        filters: [
+          { code: 'name', operator: Operator.EXACT, value: family },
+          { code: '_id', operator, value },
+        ],
+      });
+
+      expect(bundleContains(result, patient) !== undefined).toBe(expectedMatch);
+    })
+  );
+
+  test('Filter by _compartment presence', () =>
+    withTestContext(async () => {
+      const identifier = randomUUID();
+      const account = await systemRepo.createResource<Organization>({ resourceType: 'Organization' });
+      const organizationWithCompartment = await systemRepo.createResource<Organization>({
+        resourceType: 'Organization',
+        identifier: [{ value: identifier }],
+        meta: { accounts: [createReference(account)] },
+      });
+      const organizationWithoutCompartment = await systemRepo.createResource<Organization>({
+        resourceType: 'Organization',
+        identifier: [{ value: identifier }],
+      });
+
+      const presentResult = await systemRepo.search({
+        resourceType: 'Organization',
+        filters: [
+          { code: 'identifier', operator: Operator.EQUALS, value: identifier },
+          { code: '_compartment', operator: Operator.MISSING, value: 'false' },
+        ],
+      });
+      expect(bundleContains(presentResult, organizationWithCompartment)).toBeDefined();
+      expect(bundleContains(presentResult, organizationWithoutCompartment)).toBeUndefined();
+
+      const missingResult = await systemRepo.search({
+        resourceType: 'Organization',
+        filters: [
+          { code: 'identifier', operator: Operator.EQUALS, value: identifier },
+          { code: '_compartment', operator: Operator.MISSING, value: 'true' },
+        ],
+      });
+      expect(bundleContains(missingResult, organizationWithCompartment)).toBeUndefined();
+      expect(bundleContains(missingResult, organizationWithoutCompartment)).toBeDefined();
+    }));
+
   test('Filter by chained _id', () =>
     withTestContext(async () => {
       const organizationId = randomUUID();
@@ -1123,6 +1186,21 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
 
       expect(searchResult1.entry?.length).toStrictEqual(1);
       expect(bundleContains(searchResult1 as Bundle, patient as Patient)).toBeDefined();
+    }));
+
+  test('Filter by chained _id presence', () =>
+    withTestContext(async () => {
+      const organization = await repo.createResource<Organization>({ resourceType: 'Organization' });
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        managingOrganization: createReference(organization),
+      });
+
+      const presentResult = await repo.search(parseSearchRequest('Patient?organization._id:missing=false'));
+      expect(bundleContains(presentResult, patient)).toBeDefined();
+
+      const missingResult = await repo.search(parseSearchRequest('Patient?organization._id:missing=true'));
+      expect(bundleContains(missingResult, patient)).toBeUndefined();
     }));
 
   test('Reverse filter by chained _id', () =>
@@ -1143,6 +1221,83 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         parseSearchRequest(`Location?_has:HealthcareService:location:_id=${healthcareService.id}`)
       );
       expect(searchResult.entry?.[0]?.resource?.id).toStrictEqual(location.id);
+
+      const presentResult = await repo.search(
+        parseSearchRequest('Location?_has:HealthcareService:location:_id:missing=false')
+      );
+      expect(bundleContains(presentResult, location)).toBeDefined();
+
+      const missingResult = await repo.search(
+        parseSearchRequest('Location?_has:HealthcareService:location:_id:missing=true')
+      );
+      expect(bundleContains(missingResult, location)).toBeUndefined();
+    }));
+
+  test('Reverse filter by _compartment:_id', () =>
+    withTestContext(async () => {
+      const { repo } = await createTestProject({ membership: { admin: true }, withRepo: true });
+      const organizationA = await repo.createResource<Organization>({ resourceType: 'Organization' });
+      const organizationB = await repo.createResource<Organization>({ resourceType: 'Organization' });
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { accounts: [createReference(organizationA), createReference(organizationB)] },
+      });
+      expect(patient.meta?.compartment).toContainEqual({ reference: getReferenceString(organizationA) });
+      expect(patient.meta?.compartment).toContainEqual({ reference: getReferenceString(organizationB) });
+
+      const searchResult = await repo.search(
+        parseSearchRequest(`Organization?_has:Patient:_compartment:_id=${patient.id}`)
+      );
+      // Both compartment Organizations returned
+      expect(searchResult.entry?.map((e) => e.resource?.id)).toContainExactly([organizationA.id, organizationB.id]);
+    }));
+
+  test('Forward filter by _compartment.name', () =>
+    withTestContext(async () => {
+      const { repo } = await createTestProject({ membership: { admin: true }, withRepo: true });
+
+      // Both Organizations considered, but only one matches
+      const organizationA = await repo.createResource<Organization>({
+        resourceType: 'Organization',
+        name: 'Compartment Chain Org ' + randomUUID(),
+      });
+      const organizationB = await repo.createResource<Organization>({
+        resourceType: 'Organization',
+        name: 'Other Org ' + randomUUID(),
+      });
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { accounts: [createReference(organizationB), createReference(organizationA)] },
+      });
+
+      const searchResult = await repo.search(
+        parseSearchRequest(`Patient?_compartment:Organization.name=${organizationA.name}`)
+      );
+      expect(searchResult.entry?.map((e) => e.resource?.id)).toStrictEqual([patient.id]);
+    }));
+
+  test('Chained filter with _compartment as middle link', () =>
+    withTestContext(async () => {
+      const { repo } = await createTestProject({ membership: { admin: true }, withRepo: true });
+      const organization = await repo.createResource<Organization>({
+        resourceType: 'Organization',
+        name: randomUUID(),
+      });
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { accounts: [createReference(organization)] },
+      });
+      const encounter = await repo.createResource<Encounter>({
+        resourceType: 'Encounter',
+        status: 'finished',
+        class: { code: 'test' },
+        subject: createReference(patient),
+      });
+
+      const searchResult = await repo.search(
+        parseSearchRequest(`Encounter?patient._compartment:Organization.name=${organization.name?.substring(0, 8)}`)
+      );
+      expect(searchResult.entry?.map((e) => e.resource?.id)).toStrictEqual([encounter.id]);
     }));
 
   test('Empty _id', async () =>
@@ -1265,7 +1420,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
             },
           ],
         });
-        fail('Expected error');
+        expect.fail('Expected error');
       } catch (err) {
         expect(normalizeErrorString(err)).toStrictEqual('Search filter value must be a string');
       }
@@ -1284,7 +1439,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
             },
           ],
         });
-        fail('Expected error');
+        expect.fail('Expected error');
       } catch (err) {
         expect(normalizeErrorString(err)).toStrictEqual('Search filter value cannot contain null bytes');
       }
@@ -2303,8 +2458,62 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
             `Patient?_has:Observation:subject:encounter:Encounter._has:DiagnosticReport:encounter:result.specimen.parent.collected=2023`
           )
         )
-      ).rejects.toThrow(new Error('Search chains longer than three links are not currently supported'));
+      ).rejects.toThrow('Search chains longer than three links are not currently supported');
     }));
+
+  describe('disableChainedSearch', () => {
+    afterEach(() => {
+      config.disableChainedSearch = undefined;
+    });
+
+    test.each([
+      'Observation?subject:Patient.name=Alice',
+      'Patient?_has:Observation:subject:code=123',
+      'DiagnosticReport?result:Observation.subject:Patient.name=Alice',
+      `Patient?_has:Observation:subject:_id=${randomUUID()}`,
+    ])('Rejects chained search through disabled type: %s', (searchString) =>
+      withTestContext(async () => {
+        config.disableChainedSearch = ['Observation'];
+        await expect(repo.search(parseSearchRequest(searchString))).rejects.toThrow(
+          'Chained search is disabled for Observation'
+        );
+      })
+    );
+
+    test.each([
+      `Observation?subject:Patient._id=${randomUUID()}`,
+      'Encounter?patient.name=Alice',
+      'DiagnosticReport?result.code=123',
+    ])('Allows chained search not using disabled reference table: %s', (searchString) =>
+      withTestContext(async () => {
+        config.disableChainedSearch = ['Observation'];
+        await expect(repo.search(parseSearchRequest(searchString))).resolves.toBeDefined();
+      })
+    );
+
+    test('Chained search works again after reindex', () =>
+      withTestContext(async () => {
+        config.disableChainedSearch = ['Observation'];
+        const code = randomUUID();
+        const patient = await repo.createResource<Patient>({ resourceType: 'Patient' });
+        const obs = await repo.createResource<Observation>({
+          resourceType: 'Observation',
+          status: 'final',
+          code: { coding: [{ code }] },
+          subject: createReference(patient),
+        });
+        const searchRequest = parseSearchRequest<Patient>(`Patient?_has:Observation:subject:code=${code}`);
+        await expect(repo.search(searchRequest)).rejects.toThrow('Chained search is disabled for Observation');
+
+        config.disableChainedSearch = undefined;
+        const beforeReindex = await repo.search(searchRequest);
+        expect(beforeReindex.entry).toHaveLength(0);
+
+        await systemRepo.reindexResources([obs]);
+        const afterReindex = await repo.search(searchRequest);
+        expect(afterReindex.entry?.map((e) => e.resource?.id)).toStrictEqual([patient.id]);
+      }));
+  });
 
   test.each([
     ['Patient?organization.invalid.name=Kaiser', 'Invalid search parameter in chain: Organization?invalid'],
@@ -2320,9 +2529,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
     ],
     ['Patient?_has:Observation:status=active', 'Invalid search chain: _has:Observation:status'],
   ])('Invalid chained search parameters: %s', (searchString: string, errorMsg: string) => {
-    return withTestContext(async () =>
-      expect(repo.search(parseSearchRequest(searchString))).rejects.toStrictEqual(new Error(errorMsg))
-    );
+    return withTestContext(async () => expect(repo.search(parseSearchRequest(searchString))).rejects.toThrow(errorMsg));
   });
 
   test('Chained search with modifier', () =>
@@ -2449,6 +2656,50 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(bundleContains(bundle, response)).toMatchObject<BundleEntry>({ search: { mode: 'match' } });
       expect(bundleContains(bundle, questionnaire)).toMatchObject<BundleEntry>({ search: { mode: 'include' } });
     }));
+
+  test.each<[string, AccessPolicyResource[]]>([
+    ['default', []],
+    ['read interaction', [{ resourceType: 'Questionnaire', interaction: ['read'] }]],
+  ])('Include canonical with access policy (%s)', (_, questionnairePolicy) =>
+    withTestContext(async () => {
+      const { repo, project } = await createTestProject({
+        withRepo: true,
+        accessPolicy: {
+          resource: [{ resourceType: 'CarePlan' }, { resourceType: 'PlanDefinition' }, ...questionnairePolicy],
+        },
+      });
+
+      const canonicalURL = 'http://example.com/fhir/definition/' + randomUUID();
+      const questionnaire = await repo.getSystemRepo().createResource<Questionnaire>({
+        resourceType: 'Questionnaire',
+        meta: { project: project.id },
+        status: 'active',
+        url: canonicalURL,
+      });
+      const planDefinition = await repo.createResource<PlanDefinition>({
+        resourceType: 'PlanDefinition',
+        status: 'active',
+        url: canonicalURL,
+      });
+      const carePlan = await repo.createResource<CarePlan>({
+        resourceType: 'CarePlan',
+        status: 'active',
+        intent: 'plan',
+        subject: { reference: 'Patient/' + randomUUID() },
+        instantiatesCanonical: [canonicalURL],
+      });
+
+      const bundle = await repo.search({
+        resourceType: 'CarePlan',
+        include: [{ resourceType: 'CarePlan', searchParam: 'instantiates-canonical' }],
+        filters: [{ code: '_id', operator: Operator.EQUALS, value: carePlan.id }],
+      });
+      expect(bundle.entry).toHaveLength(2);
+      expect(bundleContains(bundle, carePlan)).toMatchObject<BundleEntry>({ search: { mode: 'match' } });
+      expect(bundleContains(bundle, planDefinition)).toMatchObject<BundleEntry>({ search: { mode: 'include' } });
+      expect(bundleContains(bundle, questionnaire)).toBeUndefined();
+    })
+  );
 
   test('Include PlanDefinition mixed types', () =>
     withTestContext(async () => {
@@ -2628,7 +2879,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         name: randomUUID(),
       });
 
-      const patient = await getGlobalSystemRepo().createResource({
+      const patient = await repo.getSystemRepo().createResource({
         resourceType: 'Patient',
         meta: { project: project.id },
         managingOrganization: createReference(organization),
@@ -2757,7 +3008,9 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         ],
       });
 
-      const expected = [
+      expect(
+        bundle.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`)
+      ).toContainExactly([
         `match:Patient/${patient.id}`,
         `include:Patient/${linked1.id}`,
         `include:Patient/${linked2.id}`,
@@ -2765,11 +3018,87 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         `include:Organization/${organization1.id}`,
         `include:Practitioner/${practitioner1.id}`,
         `include:Practitioner/${practitioner2.id}`,
-      ].sort();
+      ]);
+    }));
 
+  test('_include with target type', () =>
+    withTestContext(async () => {
+      // gh-9765: AuditEvent.entity.what can reference many types, so
+      // _include=AuditEvent:entity:Task must include only the Task, not every
+      // referenced resource type.
+      const task = await repo.createResource<Task>({
+        resourceType: 'Task',
+        status: 'completed',
+        intent: 'order',
+      });
+      const referencedAuditEvent = await repo.createResource<AuditEvent>({
+        resourceType: 'AuditEvent',
+        recorded: '2026-01-01T00:00:00.000Z',
+        type: { system: 'http://terminology.hl7.org/CodeSystem/audit-event-type', code: 'rest' },
+        agent: [{ requestor: true }],
+        source: { observer: { display: 'test' } },
+      });
+      const auditEvent = await repo.createResource<AuditEvent>({
+        resourceType: 'AuditEvent',
+        recorded: '2026-01-01T00:00:00.000Z',
+        type: { system: 'http://terminology.hl7.org/CodeSystem/audit-event-type', code: 'rest' },
+        agent: [{ requestor: true }],
+        source: { observer: { display: 'test' } },
+        entity: [
+          { what: { reference: getReferenceString(task) } },
+          { what: { reference: getReferenceString(referencedAuditEvent) } },
+        ],
+      });
+
+      const bundle = await repo.search({
+        resourceType: 'AuditEvent',
+        filters: [{ code: 'entity', operator: Operator.EQUALS, value: getReferenceString(task) }],
+        include: [{ resourceType: 'AuditEvent', searchParam: 'entity', targetType: 'Task' }],
+      });
+
+      // The Task is included; the referenced AuditEvent is not, because its type
+      // does not match the include target type.
       expect(
-        bundle.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`).sort()
-      ).toStrictEqual(expected);
+        bundle.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`)
+      ).toContainExactly([`include:Task/${task.id}`, `match:AuditEvent/${auditEvent.id}`]);
+    }));
+
+  test('_revinclude with target type', () =>
+    withTestContext(async () => {
+      // gh-9765: _revinclude target type restricts which base resources are followed.
+      const identifier = randomUUID();
+      const task = await repo.createResource<Task>({
+        resourceType: 'Task',
+        status: 'completed',
+        intent: 'order',
+        identifier: [{ value: identifier }],
+      });
+      const auditEvent = await repo.createResource<AuditEvent>({
+        resourceType: 'AuditEvent',
+        recorded: '2026-01-01T00:00:00.000Z',
+        type: { system: 'http://terminology.hl7.org/CodeSystem/audit-event-type', code: 'rest' },
+        agent: [{ requestor: true }],
+        source: { observer: { display: 'test' } },
+        entity: [{ what: { reference: getReferenceString(task) } }],
+      });
+
+      // Target type matches the Task base result: the AuditEvent is reverse included.
+      const matched = await repo.search({
+        resourceType: 'Task',
+        filters: [{ code: 'identifier', operator: Operator.EQUALS, value: identifier }],
+        revInclude: [{ resourceType: 'AuditEvent', searchParam: 'entity', targetType: 'Task' }],
+      });
+      expect(
+        matched.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`)
+      ).toContainExactly([`include:AuditEvent/${auditEvent.id}`, `match:Task/${task.id}`]);
+
+      // Target type Patient does not match the Task base result: nothing is reverse included.
+      const notMatched = await repo.search({
+        resourceType: 'Task',
+        filters: [{ code: 'identifier', operator: Operator.EQUALS, value: identifier }],
+        revInclude: [{ resourceType: 'AuditEvent', searchParam: 'entity', targetType: 'Patient' }],
+      });
+      expect(notMatched.entry?.filter((e) => e.search?.mode === 'include')).toHaveLength(0);
     }));
 
   test('_revinclude:iterate', () =>
@@ -2901,7 +3230,9 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         ],
       });
 
-      const expected = [
+      expect(
+        bundle.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`)
+      ).toContainExactly([
         `match:Patient/${patient.id}`,
         `include:Patient/${linked1.id}`,
         `include:Patient/${linked2.id}`,
@@ -2909,11 +3240,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         `include:Observation/${observation2.id}`,
         `include:Observation/${observation3.id}`,
         `include:Observation/${observation4.id}`,
-      ].sort();
-
-      expect(
-        bundle.entry?.map((e) => `${e.search?.mode}:${e.resource?.resourceType}/${e.resource?.id}`).sort()
-      ).toStrictEqual(expected);
+      ]);
     }));
 
   test('_include depth limit', () =>
@@ -3011,7 +3338,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
           ],
           include: [{ resourceType: 'Patient', searchParam: 'link', modifier: Operator.ITERATE }],
         })
-      ).resolves.toMatchObject<Bundle>({
+      ).resolves.toMatchObject({
         resourceType: 'Bundle',
         type: 'searchset',
         entry: [],
@@ -3052,7 +3379,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         include: [{ resourceType: 'Patient', searchParam: 'general-practitioner' }],
         count: 1,
       };
-      await expect(repo.search(searchRequest)).resolves.toMatchObject<Bundle>({
+      await expect(repo.search(searchRequest)).resolves.toMatchObject({
         resourceType: 'Bundle',
         type: 'searchset',
         entry: [
@@ -3068,7 +3395,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       });
 
       searchRequest.count = 2;
-      await expect(repo.search(searchRequest)).resolves.toMatchObject<Bundle>({
+      await expect(repo.search(searchRequest)).resolves.toMatchObject({
         resourceType: 'Bundle',
         type: 'searchset',
         entry: [
@@ -3656,6 +3983,31 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(result2.entry).toHaveLength(1);
     }));
 
+  test('_filter with UUID value', () =>
+    withTestContext(async () => {
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Evelyn'] }],
+      });
+
+      // The first UUID has all digits before its first hyphen, which used to be tokenized as a date
+      // literal and truncated. That silently dropped the rest of the expression -- including the
+      // "or" branch that matches the real resource. In the parenthesized form, the UUID also used to
+      // swallow the closing parenthesis.
+      for (const value of [
+        `_id eq 12345678-1234-4123-8123-123456789abc or _id eq ${patient.id}`,
+        `(_id eq 12345678-1234-4123-8123-123456789abc or _id eq ${patient.id})`,
+      ]) {
+        const result = await repo.search({
+          resourceType: 'Patient',
+          filters: [{ code: '_filter', operator: Operator.EQUALS, value }],
+        });
+
+        expect(result.entry).toHaveLength(1);
+        expect(result.entry?.[0]?.resource?.id).toStrictEqual(patient.id);
+      }
+    }));
+
   test('_filter birthdate eq', () =>
     withTestContext(async () => {
       const patient = await repo.createResource<Patient>({
@@ -3851,8 +4203,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         ],
       });
 
-      expect(result.entry).toHaveLength(2);
-      expect(getEntryIds(result)).toStrictEqual(expect.arrayContaining([observation1.id, observation2.id]));
+      expect(getEntryIds(result)).toContainExactly([observation1.id, observation2.id]);
 
       // Patients with observations performed by themselves with an ID equal to observation1.id
       const result2 = await repo.search(
@@ -4303,6 +4654,16 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       ).rejects.toThrow(/^Unknown search parameter: xyz$/);
     }));
 
+  test('ValueSet code search parameter is not supported', async () =>
+    withTestContext(async () => {
+      await expect(
+        repo.search({
+          resourceType: 'ValueSet',
+          filters: [{ code: 'code', operator: Operator.EQUALS, value: 'abc' }],
+        })
+      ).rejects.toThrow(/^Unknown search parameter: code$/);
+    }));
+
   test('Date range search', () =>
     withTestContext(async () => {
       const ident = randomUUID();
@@ -4446,6 +4807,44 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(bundle.entry?.length).toBe(2);
       expect(bundleContains(bundle, patient)).toBeTruthy();
       expect(bundleContains(bundle, obs)).toBeTruthy();
+    }));
+
+  test('Multiple resource types with _type uses offset pagination across combined results', async () =>
+    withTestContext(async () => {
+      const patient = await repo.createResource<Patient>({ resourceType: 'Patient' });
+      const expectedIds = [patient.id];
+
+      for (let i = 0; i < 4; i++) {
+        const obs = await repo.createResource<Observation>({
+          resourceType: 'Observation',
+          status: 'final',
+          code: { text: 'test' },
+          subject: createReference(patient),
+        });
+        expectedIds.push(obs.id);
+      }
+
+      let url = `Patient?_type=Patient,Observation&_compartment=${getReferenceString(patient)}&_sort=_id&_count=2`;
+      const seenIds: string[] = [];
+      const pageSizes: number[] = [];
+
+      while (url) {
+        const bundle = await repo.search(parseSearchRequest(url));
+        pageSizes.push(bundle.entry?.length ?? 0);
+        for (const entry of bundle.entry ?? []) {
+          seenIds.push(entry.resource?.id as string);
+        }
+
+        const nextLink = bundle.link?.find((l) => l.relation === 'next')?.url;
+        if (nextLink) {
+          expect(nextLink).toContain('_type=Patient,Observation');
+          expect(nextLink).toContain('_offset=');
+        }
+        url = nextLink ?? '';
+      }
+
+      expect(pageSizes).toStrictEqual([2, 2, 1]);
+      expect(seenIds).toContainExactly(expectedIds);
     }));
 
   test('Binary search not allowed', async () =>
@@ -4899,6 +5298,24 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         expectSearchByReferenceResults(patients, observations, count, result);
       }));
 
+    test('Reference values with special characters', async () =>
+      withTestContext(async () => {
+        const patients = await createPatients(repo, 1);
+        const observations = await createObservations(repo, 2, { subject: patients[0] });
+        const patientRef = getReferenceString(patients[0]);
+        const otherRef = "Patient/o'brien";
+
+        const result = await repo.searchByReference<Observation>(
+          { resourceType: 'Observation', count: 10 },
+          'subject',
+          [otherRef, patientRef]
+        );
+
+        expect(Object.keys(result)).toStrictEqual([otherRef, patientRef]);
+        expect(result[otherRef]).toStrictEqual([]);
+        expect(result[patientRef].map((o) => o.id).sort()).toStrictEqual(observations.map((o) => o.id).sort());
+      }));
+
     test('Array reference column', async () =>
       withTestContext(async () => {
         const parentObservations = await createObservations(repo, 3, {});
@@ -5027,9 +5444,10 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         ]);
 
         // Second patient has one ServiceRequest and one Observation
-        expect(
-          result[getReferenceString(patients[1])].map((r) => r.resourceType).sort((a, b) => a.localeCompare(b))
-        ).toStrictEqual(['Observation', 'ServiceRequest']);
+        expect(result[getReferenceString(patients[1])].map((r) => r.resourceType)).toContainExactly([
+          'Observation',
+          'ServiceRequest',
+        ]);
 
         // Third patient has only Observations
         expect(result[getReferenceString(patients[2])].map((r) => r.resourceType)).toStrictEqual([
@@ -5042,7 +5460,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       withTestContext(async () => {
         try {
           await repo.search({ resourceType: 'Patient', offset: 10, cursor: 'foo' });
-          fail('Expected error');
+          expect.fail('Expected error');
         } catch (err) {
           expect(normalizeErrorString(err)).toBe('Cannot use both offset and cursor');
         }
@@ -5117,6 +5535,41 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
           }
         }
         expect(seenResources.length).toBe(50);
+      }));
+
+    test('Cursor pagination with multiple resource types from _type', () =>
+      withTestContext(async () => {
+        const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+        const expectedIds = [patient.id];
+
+        for (let i = 0; i < 49; i++) {
+          const obs = await systemRepo.createResource<Observation>({
+            resourceType: 'Observation',
+            status: 'final',
+            code: { text: 'cursor_type_test' },
+            subject: createReference(patient),
+          });
+          expectedIds.push(obs.id);
+        }
+
+        let url = `Patient?_type=Patient,Observation&_compartment=${getReferenceString(patient)}&_sort=_lastUpdated&_count=20`;
+        const seenIds: string[] = [];
+        while (url) {
+          const bundle = await systemRepo.search(parseSearchRequest(url));
+          for (const entry of bundle.entry ?? []) {
+            seenIds.push(entry.resource?.id as string);
+          }
+
+          const link = bundle.link?.find((l) => l.relation === 'next')?.url;
+          if (link) {
+            expect(link).toContain('_type=Patient,Observation');
+            expect(link).toContain('_cursor=');
+          }
+          url = link ?? '';
+        }
+
+        expect(seenIds.length).toBe(50);
+        expect(seenIds).toContainExactly(expectedIds);
       }));
 
     test('V1 cursor is not parsed as V2', () =>
@@ -5257,9 +5710,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         const result = await repo.search(
           parseSearchRequest<Observation>('Observation?code=29463-7&value-quantity=gt80')
         );
-        expect(result.entry).toHaveLength(2);
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 85)).toBeDefined();
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 90)).toBeDefined();
+        expect(result.entry?.map((e) => e.resource?.valueQuantity?.value)).toContainExactly([85, 90]);
       }));
 
     test('With units', async () =>
@@ -5267,9 +5718,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         const result = await repo.search(
           parseSearchRequest<Observation>('Observation?code=29463-7&value-quantity=gt80|http://unitsofmeasure.org|kg')
         );
-        expect(result.entry).toHaveLength(2);
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 85)).toBeDefined();
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 90)).toBeDefined();
+        expect(result.entry?.map((e: any) => e.resource?.valueQuantity?.value)).toContainExactly([85, 90]);
       }));
 
     test('Approximately', async () =>
@@ -5277,10 +5726,7 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
         const result = await repo.search(
           parseSearchRequest<Observation>('Observation?code=29463-7&value-quantity=ap80|http://unitsofmeasure.org|kg')
         );
-        expect(result.entry).toHaveLength(3);
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 75)).toBeDefined();
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 80)).toBeDefined();
-        expect(result.entry?.find((e) => e.resource?.valueQuantity?.value === 85)).toBeDefined();
+        expect(result.entry?.map((e: any) => e.resource?.valueQuantity?.value)).toContainExactly([75, 80, 85]);
       }));
   });
 
@@ -5320,9 +5766,9 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
   );
 
   describe('discourage sequential scans', () => {
-    let querySpy: jest.SpyInstance;
+    let querySpy: MockInstance;
     beforeEach(() => {
-      querySpy = jest.spyOn(repo.getDatabaseClient(DatabaseMode.READER), 'query');
+      querySpy = vi.spyOn(repo.getDatabaseClient(repoAccess.sqlReadConfig('Patient')), 'query');
     });
 
     afterEach(() => {
@@ -5344,8 +5790,6 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(querySpy).toHaveBeenNthCalledWith(1, expect.stringContaining('SET enable_seqscan = off'));
       expect(querySpy).toHaveBeenNthCalledWith(2, expect.stringContaining('SELECT'), expect.anything());
       expect(querySpy).toHaveBeenNthCalledWith(3, expect.stringContaining('RESET enable_seqscan'));
-
-      querySpy.mockRestore();
     });
 
     test('config.fhirSearchMinLimit', async () => {
@@ -5356,17 +5800,27 @@ describe.each<Project['features']>([undefined, ['range-search']])('project-scope
       expect(querySpy).toHaveBeenNthCalledWith(1, expect.stringMatching(/LIMIT 2$/), expect.anything());
       querySpy.mockClear();
 
+      // resourceOnly searches skip the extra "next page" row
+      await repo.searchOne(parseSearchRequest('Patient?identifier=123'));
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy).toHaveBeenNthCalledWith(1, expect.stringMatching(/LIMIT 1$/), expect.anything());
+      querySpy.mockClear();
+
       config.fhirSearchMinLimit = 39;
       await repo.search(parseSearchRequest('Patient?identifier=123&_count=1'));
       expect(querySpy).toHaveBeenCalledTimes(1);
       expect(querySpy).toHaveBeenNthCalledWith(1, expect.stringMatching(/LIMIT 39$/), expect.anything());
       querySpy.mockClear();
+
+      await repo.searchOne(parseSearchRequest('Patient?identifier=123'));
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy).toHaveBeenNthCalledWith(1, expect.stringMatching(/LIMIT 39$/), expect.anything());
     });
   });
 });
 
 describe.each([true, false])('systemRepo', (rangeSearch) => {
-  const systemRepo = getGlobalSystemRepo();
+  const systemRepo = getTestProjectSystemRepo();
 
   beforeAll(async () => {
     const config = await loadTestConfig();
@@ -5387,17 +5841,13 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
       const patient1 = await systemRepo.createResource<Patient>({
         resourceType: 'Patient',
         identifier: [{ system: 'id', value: idValue }],
-        meta: {
-          project: project1,
-        },
+        meta: { project: project1 },
       });
 
       const patient2 = await systemRepo.createResource<Patient>({
         resourceType: 'Patient',
         identifier: [{ system: 'id', value: idValue }],
-        meta: {
-          project: project2,
-        },
+        meta: { project: project2 },
       });
 
       const patient3 = await systemRepo.createResource<Patient>({
@@ -5457,6 +5907,34 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
       expect(bundleContains(presentBundle, patient1)).toBeDefined();
       expect(bundleContains(presentBundle, patient2)).toBeDefined();
     }));
+
+  test.each([true, false])('Sort by _project; desc=%s', (descending) =>
+    withTestContext(async () => {
+      const idValue = randomUUID();
+      const projectA = await systemRepo.createResource<Project>({ resourceType: 'Project' });
+      const projectB = await systemRepo.createResource<Project>({ resourceType: 'Project' });
+      const [project1, project2] = [projectA.id, projectB.id].sort();
+      const patient1 = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        identifier: [{ system: 'id', value: idValue }],
+        meta: { project: project1 },
+      });
+      const patient2 = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        identifier: [{ system: 'id', value: idValue }],
+        meta: { project: project2 },
+      });
+
+      const bundle = await systemRepo.search<Patient>({
+        resourceType: 'Patient',
+        filters: [{ code: 'identifier', operator: Operator.EQUALS, value: idValue }],
+        sortRules: [{ code: '_project', descending }],
+      });
+
+      const expected = descending ? [patient2.id, patient1.id] : [patient1.id, patient2.id];
+      expect(bundle.entry?.map((e) => e.resource?.id)).toStrictEqual(expected);
+    })
+  );
 
   test('Filter by _lastUpdated', () =>
     withTestContext(async () => {
@@ -5647,7 +6125,7 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
     withTestContext(async () => {
       const type = randomUUID();
       const searchRequest = parseSearchRequest(`PractitionerRole?_total=accurate&organization.type=${type}`);
-      await expect(systemRepo.search(searchRequest)).resolves.toMatchObject<Partial<Bundle>>({
+      await expect(systemRepo.search(searchRequest)).resolves.toMatchObject({
         type: 'searchset',
         total: 0,
       });
@@ -5671,7 +6149,7 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
         new SelectQuery('Patient').column('__version').where('id', '=', id);
 
       // patient1 at OLDER_VERSION, patient2 at Repository.VERSION
-      const client = systemRepo.getDatabaseClient(DatabaseMode.WRITER);
+      const client = systemRepo.getDatabaseClient(repoAccess.sqlWrite('Patient'));
       const OLDER_VERSION = Repository.VERSION - 1;
       await client.query('UPDATE "Patient" SET __version = $1 WHERE id = $2', [OLDER_VERSION, patient1.id]);
       expect((await getVersionQuery(patient1.id).execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
@@ -5777,6 +6255,16 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
       // special search params
       ['Patient?_id:in=123', 'Invalid modifier'],
       ['Patient?_id:not-in=123', 'Invalid modifier'],
+      ['Patient?_id:text=123', 'Invalid modifier'],
+      ['Patient?_id:above=123', 'Invalid modifier'],
+      ['Patient?_id:below=123', 'Invalid modifier'],
+      ['Patient?_id:of-type=123', 'Invalid modifier'],
+      ['Patient?_id:contains=123', 'Invalid modifier'],
+      ['Patient?_id:identifier=123', 'Invalid modifier'],
+      ['Patient?_id:iterate=123', 'Invalid modifier'],
+      ['Patient?_id:missing=maybe', "must have a value of 'true' or 'false'"],
+      ['Patient?_project:missing=maybe', "must have a value of 'true' or 'false'"],
+      ['Patient?_compartment:missing=maybe', "must have a value of 'true' or 'false'"],
       ['Patient?_lastUpdated:in=2025-10-15', 'Invalid modifier'],
       ['Patient?_lastUpdated:not-in=2025-10-15', 'Invalid modifier'],
       ['Patient?_deleted:in=true', 'Invalid modifier'],
@@ -5797,7 +6285,7 @@ describe.each([true, false])('systemRepo', (rangeSearch) => {
       // lookup table
       ['Patient?name:in=123', 'Invalid modifier'],
       ['Patient?name:not-in=123', 'Invalid modifier'],
-    ])(':in and :not-in for %s', (searchString, expectedError) =>
+    ])('Reject invalid operator or modifier for %s', (searchString, expectedError) =>
       withTestContext(async () => {
         await expect(async () => {
           const searchRequest = parseSearchRequest(searchString);

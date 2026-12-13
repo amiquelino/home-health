@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
 import type { Practitioner } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { render } from '../../test-utils/render';
 import { ResourceHistoryPage } from './ResourceHistoryPage';
 
 describe('ResourceHistoryPage', () => {
@@ -22,12 +22,12 @@ describe('ResourceHistoryPage', () => {
     return render(
       <MemoryRouter initialEntries={[url]}>
         <MedplumProvider medplum={medplum}>
-          <MantineProvider>
-            <Notifications />
-            <Routes>
-              <Route path="/:resourceType/:id/history" element={<ResourceHistoryPage />} />
-            </Routes>
-          </MantineProvider>
+          <Notifications />
+          <Routes>
+            <Route path="/:resourceType/:id/history" element={<ResourceHistoryPage />} />
+            <Route path="/:resourceType/history" element={<ResourceHistoryPage />} />
+            <Route path="/history" element={<ResourceHistoryPage />} />
+          </Routes>
         </MedplumProvider>
       </MemoryRouter>
     );
@@ -72,18 +72,29 @@ describe('ResourceHistoryPage', () => {
   });
 
   test('Returns null when resourceType is missing', async () => {
-    setup('/123/history');
-    await waitFor(() => {
-      expect(screen.queryByText('History')).not.toBeInTheDocument();
-    });
+    setup('/history');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
   });
 
   test('Returns null when id is missing', async () => {
     setup('/Practitioner/history');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+  });
 
-    await waitFor(() => {
-      expect(screen.queryByText('History')).not.toBeInTheDocument();
+  test('Renders history table', async () => {
+    const practitioner = await medplum.createResource<Practitioner>({
+      resourceType: 'Practitioner',
+      name: [{ family: 'Test' }],
     });
+
+    setup(`/Practitioner/${practitioner.id}/history`);
+
+    expect(await screen.findByText('Author')).toBeInTheDocument();
+    expect(screen.getByText('Date')).toBeInTheDocument();
+    expect(screen.getByText('Version')).toBeInTheDocument();
+    expect(screen.getByText(practitioner.meta?.versionId as string)).toBeInTheDocument();
   });
 
   test('Renders with different resource types', async () => {

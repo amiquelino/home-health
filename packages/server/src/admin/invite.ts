@@ -2,46 +2,63 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { InviteRequest, ProfileResource, SearchRequest, WithId } from '@medplum/core';
 import {
+  AccessPolicyInteraction,
   allOk,
   badRequest,
   conflict,
   createReference,
+  escapeSearchValue,
   getReferenceString,
   isCreated,
   isNotFound,
+  multipleMatches,
   normalizeErrorString,
   OperationOutcomeError,
   Operator,
   resolveId,
 } from '@medplum/core';
-import type { AccessPolicy, Project, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
+import type {
+  AccessPolicy,
+  Patient,
+  Project,
+  ProjectMembership,
+  Reference,
+  RelatedPerson,
+  User,
+} from '@medplum/fhirtypes';
 import type { Request, Response } from 'express';
-import { body, oneOf } from 'express-validator';
+import { oneOf } from 'express-validator';
 import type Mail from 'nodemailer/lib/mailer';
-import { authenticator } from 'otplib';
+import { hasExternalAuth } from '../auth/method';
 import { resetPassword } from '../auth/resetpassword';
-import { bcryptHashPassword, createProjectMembership } from '../auth/utils';
+import { bcryptHashPassword, createProjectMembership, isPractitionerEmailDomainAllowed } from '../auth/utils';
 import { getConfig } from '../config/loader';
 import { getAuthenticatedContext, tryGetRequestContext } from '../context';
 import { sendEmail } from '../email/email';
+import { getAllowedProjects, getRepoForProjects } from '../fhir/accesspolicy';
+import { getDefaultAccessPolicy, getDefaultPatientAccessPolicy } from '../fhir/default-access-policies';
 import type { SystemRepository } from '../fhir/repo';
 import { getProjectSystemRepo } from '../fhir/repo';
 import { sendFhirResponse } from '../fhir/response';
 import { getLogger } from '../logger';
 import { generateSecret } from '../oauth/keys';
-import { makeValidationMiddleware } from '../util/validator';
+import { LogThrottle } from '../util/logthrottle';
+import { emailField, makeValidationMiddleware, passwordField, stringField } from '../util/validator';
+
+const unverifiedEmailMatchLogThrottle = new LogThrottle(10 * 60 * 1000); // 10 minute window
 
 export const inviteValidator = makeValidationMiddleware([
-  body('resourceType').isIn(['Patient', 'Practitioner', 'RelatedPerson']).withMessage('Resource type is required'),
-  body('firstName').notEmpty().withMessage('First name is required'),
-  body('lastName').notEmpty().withMessage('Last name is required'),
-  oneOf(
-    [
-      body('email').isEmail().withMessage('Valid email address is required'),
-      body('externalId').notEmpty().withMessage('External ID cannot be empty'),
-    ],
-    { message: 'Either email or externalId is required' }
-  ),
+  stringField('resourceType', 'Resource type is required').isIn(['Patient', 'Practitioner', 'RelatedPerson']),
+  stringField('firstName', 'First name is required').notEmpty(),
+  stringField('lastName', 'Last name is required').notEmpty(),
+  oneOf([emailField(), stringField('externalId', 'External ID cannot be empty').notEmpty()], {
+    message: 'Either email or externalId is required',
+  }),
+  stringField('patient.reference', 'Patient must be a reference to a Patient resource')
+    .optional()
+    .matches(/^Patient\/[^/]+$/)
+    .withMessage('Patient must be a reference to a Patient resource'),
+  passwordField().optional(),
 ]);
 
 export async function inviteHandler(req: Request, res: Response): Promise<void> {
@@ -78,6 +95,16 @@ export async function inviteUser(request: ServerInviteRequest): Promise<ServerIn
   }
 
   const { project, email } = request;
+  const invitedBySuperAdmin = tryGetRequestContext()?.authState?.project?.superAdmin;
+  if (
+    email &&
+    !invitedBySuperAdmin &&
+    request.resourceType === 'Practitioner' &&
+    !isPractitionerEmailDomainAllowed(email, project, getConfig().blockedEmailDomains)
+  ) {
+    throw new OperationOutcomeError(badRequest('Email domain is not allowed for this project', 'email'));
+  }
+
   let existingUser = false;
   let passwordResetUrl: string | undefined;
 
@@ -85,51 +112,49 @@ export async function inviteUser(request: ServerInviteRequest): Promise<ServerIn
   const userResource = await makeUserResource(request);
   let user: WithId<User>;
   if (email) {
-    const { resource: result, outcome } = await systemRepo.withTransaction(
-      async () => {
-        // If inviting with an email address, check for existing memberships
-        // tied to this project/email combination that are at a different scope
-        // than the one we would create. This avoids confusion of someone
-        // having separate server-scoped and project-scoped user records.
-        //
-        // This check is bypassed if the caller explicitly passes `forceNewMembership: true`
-        if (!request.forceNewMembership) {
-          const projectFilter = userResource.project
-            ? { code: 'user:User.project', operator: Operator.MISSING, value: 'true' }
-            : { code: 'user:User.project', operator: Operator.EXACT, value: `Project/${project.id}` };
+    // If inviting with an email address, check for existing memberships
+    // tied to this project/email combination that are at a different scope
+    // than the one we would create. This avoids confusion of someone
+    // having separate server-scoped and project-scoped user records.
+    //
+    // This check is bypassed if the caller explicitly passes `forceNewMembership: true`.
+    // It is intentionally separate from the conditional create: the ProjectMembership
+    // is created later in the invite flow, so wrapping only this check and User creation
+    // in a larger transaction does not make the cross-resource invariant atomic.
+    if (!request.forceNewMembership) {
+      const projectFilter = userResource.project
+        ? { code: 'user:User.project', operator: Operator.MISSING, value: 'true' }
+        : { code: 'user:User.project', operator: Operator.EXACT, value: `Project/${project.id}` };
 
-          const existingMemberships = await systemRepo.searchResources<ProjectMembership>({
-            resourceType: 'ProjectMembership',
-            filters: [
-              { code: 'user:User.email', operator: Operator.EXACT, value: email },
-              { code: 'project', operator: Operator.EXACT, value: `Project/${project.id}` },
-              projectFilter,
-            ],
-          });
+      const existingMemberships = await systemRepo.searchResources<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        filters: [
+          { code: 'user:User.email', operator: Operator.EXACT, value: escapeSearchValue(email) },
+          { code: 'project', operator: Operator.EXACT, value: `Project/${project.id}` },
+          projectFilter,
+        ],
+      });
 
-          if (existingMemberships.length > 0) {
-            throw new OperationOutcomeError(conflict('User is already a member of this project'));
-          }
-        }
+      if (existingMemberships.length > 0) {
+        throw new OperationOutcomeError(conflict('User is already a member of this project'));
+      }
+    }
 
-        const searchRequest: SearchRequest<User> = {
-          resourceType: 'User',
-          filters: [
-            {
-              code: 'email',
-              operator: Operator.EXACT,
-              value: email,
-            },
-            userResource.project
-              ? { code: 'project', operator: Operator.EQUALS, value: `Project/${project.id}` }
-              : { code: 'project', operator: Operator.MISSING, value: 'true' },
-          ],
-        };
+    const searchRequest: SearchRequest<User> = {
+      resourceType: 'User',
+      filters: [
+        {
+          code: 'email',
+          operator: Operator.EXACT,
+          value: escapeSearchValue(email),
+        },
+        userResource.project
+          ? { code: 'project', operator: Operator.EQUALS, value: `Project/${project.id}` }
+          : { code: 'project', operator: Operator.MISSING, value: 'true' },
+      ],
+    };
 
-        return systemRepo.conditionalCreate(userResource, searchRequest);
-      },
-      { serializable: true }
-    );
+    const { resource: result, outcome } = await systemRepo.conditionalCreate(userResource, searchRequest);
     user = result;
     existingUser = !isCreated(outcome);
   } else {
@@ -137,7 +162,8 @@ export async function inviteUser(request: ServerInviteRequest): Promise<ServerIn
   }
 
   logger.info('User created', { id: user.id, email });
-  if (!existingUser) {
+  // Users on a domain with an external identity provider cannot set a password, so they get no link
+  if (!existingUser && !(email && (await hasExternalAuth(email)))) {
     passwordResetUrl = await resetPassword(systemRepo, user, 'invite');
   }
 
@@ -147,11 +173,46 @@ export async function inviteUser(request: ServerInviteRequest): Promise<ServerIn
   // Upsert ProjectMembership resource to connect User to profile resource in the given Project
   const membership = await upsertProjectMembership(systemRepo, request, project, user, profile);
 
+  if (existingUser) {
+    logUnverifiedEmailMatch(user, membership, 'invite');
+  }
+
   if (email && request.sendEmail !== false) {
     await sendInviteEmail(systemRepo, request, user, existingUser, passwordResetUrl);
   }
 
   return { user, profile, membership };
+}
+
+/**
+ * Diagnostic logging for a membership granted to an existing User that was matched by email address
+ * but has not verified that address.
+ * @param user - The existing User matched by email address.
+ * @param membership - The ProjectMembership granted to the User.
+ * @param source - The operation that granted the membership.
+ */
+export function logUnverifiedEmailMatch(
+  user: WithId<User>,
+  membership: WithId<ProjectMembership>,
+  source: 'invite' | 'project-init'
+): void {
+  if (user.emailVerified) {
+    return;
+  }
+  const projectId = resolveId(membership.project);
+  unverifiedEmailMatchLogThrottle.maybeLog([projectId, user.id].join('|'), (suppressed) => {
+    getLogger().warn('Membership granted to existing user with unverified email', {
+      source,
+      userId: user.id,
+      userProject: user.project?.reference,
+      projectId,
+      membershipId: membership.id,
+      profile: membership.profile.reference,
+      admin: membership.admin,
+      invitedBy: membership.invitedBy?.reference,
+      suppressed,
+    });
+  });
 }
 
 async function makeUserResource(request: ServerInviteRequest): Promise<User> {
@@ -168,11 +229,6 @@ async function makeUserResource(request: ServerInviteRequest): Promise<User> {
     project = createReference(request.project);
   }
 
-  let mfaSecret: string | undefined = undefined;
-  if (mfaRequired) {
-    mfaSecret = authenticator.generateSecret();
-  }
-
   return {
     resourceType: 'User',
     meta: project ? { project: resolveId(project) } : undefined,
@@ -182,7 +238,6 @@ async function makeUserResource(request: ServerInviteRequest): Promise<User> {
     passwordHash,
     project,
     mfaRequired,
-    mfaSecret,
   };
 }
 
@@ -200,7 +255,7 @@ async function upsertProfileResource(
     }
     return profile;
   } else {
-    const { resourceType, firstName, lastName, project, email } = request;
+    const { resourceType, firstName, lastName, project, email, patient } = request;
     const resource = {
       resourceType,
       meta: {
@@ -215,21 +270,60 @@ async function upsertProfileResource(
       telecom: email ? [{ system: 'email', use: 'work', value: email }] : undefined,
     } as ProfileResource;
 
+    // RelatedPerson.patient is a required FHIR field. Validate and attach the
+    // patient reference when one is provided. The requirement is only enforced
+    // below, when a new RelatedPerson would actually be created.
+    if (resourceType === 'RelatedPerson' && patient) {
+      let referencedPatient: WithId<Patient>;
+      try {
+        referencedPatient = await systemRepo.readReference<Patient>(patient);
+      } catch (err) {
+        // Convert notFound into a descriptive badRequest, since a bad patient
+        // reference in the request is a client error (consistent with access policies).
+        if (err instanceof OperationOutcomeError && isNotFound(err.outcome)) {
+          throw new OperationOutcomeError(badRequest(`Patient ${getReferenceString(patient)} does not exist`));
+        }
+        throw err;
+      }
+      if (referencedPatient.meta?.project !== project.id) {
+        throw new OperationOutcomeError(badRequest('Patient does not belong to project'));
+      }
+      (resource as RelatedPerson).patient = createReference(referencedPatient);
+    }
+
     if (email) {
+      const filters = [
+        {
+          code: '_project',
+          operator: Operator.EQUALS,
+          value: project.id,
+        },
+        {
+          code: 'email',
+          operator: Operator.EQUALS,
+          value: escapeSearchValue(email),
+        },
+      ];
+
+      // Inviting by email may match an existing profile (e.g. a previously
+      // created RelatedPerson), in which case no patient is required. Only
+      // enforce the patient requirement when a new RelatedPerson would be created.
+      if (resourceType === 'RelatedPerson' && !patient) {
+        // Search for up to 2 matches so duplicates are detected deterministically
+        // rather than arbitrarily picking one (mirrors conditionalCreate).
+        const matches = await systemRepo.searchResources<RelatedPerson>({ resourceType, filters, count: 2 });
+        if (matches.length > 1) {
+          throw new OperationOutcomeError(multipleMatches);
+        }
+        if (matches.length === 0) {
+          throw new OperationOutcomeError(badRequest('Patient is required to create a RelatedPerson'));
+        }
+        return matches[0];
+      }
+
       const { resource: result, outcome } = await systemRepo.conditionalCreate(resource, {
         resourceType,
-        filters: [
-          {
-            code: '_project',
-            operator: Operator.EQUALS,
-            value: project.id,
-          },
-          {
-            code: 'email',
-            operator: Operator.EQUALS,
-            value: email,
-          },
-        ],
+        filters,
       });
 
       if (isCreated(outcome)) {
@@ -241,6 +335,11 @@ async function upsertProfileResource(
       }
       return result;
     } else {
+      // Without an email there is nothing to match against, so a new resource is
+      // always created and the RelatedPerson patient requirement applies.
+      if (resourceType === 'RelatedPerson' && !patient) {
+        throw new OperationOutcomeError(badRequest('Patient is required to create a RelatedPerson'));
+      }
       const profile = await systemRepo.createResource(resource);
       getLogger().info('Profile created', {
         reference: getReferenceString(profile),
@@ -280,6 +379,10 @@ async function validateAccessPolicies(
     }
   }
 
+  if (request.membership?.accessPolicy) {
+    references.push(request.membership.accessPolicy);
+  }
+
   if (Array.isArray(request.membership?.access)) {
     for (const access of request.membership.access) {
       if (access.policy) {
@@ -295,6 +398,7 @@ async function validateAccessPolicies(
 
   // Batch read all access policies at once
   const results = await systemRepo.readReferences<AccessPolicy>(references);
+  const projectRepo = getRepoForProjects(await getAllowedProjects(project, systemRepo));
 
   // Validate each result
   for (let i = 0; i < results.length; i++) {
@@ -311,8 +415,7 @@ async function validateAccessPolicies(
       throw result;
     }
 
-    // Check if the access policy belongs to the project
-    if (result.meta?.project && result.meta.project !== project.id) {
+    if (!projectRepo.canPerformInteraction(AccessPolicyInteraction.READ, result)) {
       throw new OperationOutcomeError(badRequest(`Access policy ${policyRefString} does not belong to this project`));
     }
   }
@@ -337,19 +440,78 @@ async function upsertProjectMembership(
     ...request.membership,
   };
 
+  // Patients only. RelatedPerson and Practitioner invites are unchanged.
+  // Also applies on upsert when no policy is provided in the request.
+  if (request.resourceType === 'Patient' && !partialMembership.accessPolicy && !partialMembership.access?.length) {
+    const defaultPolicy = getDefaultPatientAccessPolicy(project);
+    if (defaultPolicy) {
+      partialMembership.accessPolicy = defaultPolicy;
+    }
+  }
+
+  // RelatedPerson's profile is not the patient. Put the associated Patient on
+  // ProjectMembership.access.parameter so login substitutes it for %patient in the policy
+  // criteria. Without that parameter, login would substitute the RelatedPerson profile.
+  if (
+    request.resourceType === 'RelatedPerson' &&
+    !partialMembership.accessPolicy &&
+    !partialMembership.access?.length
+  ) {
+    const defaultPolicy = getDefaultAccessPolicy(project, 'RelatedPerson');
+    const patientRef = (profile as RelatedPerson).patient;
+    if (defaultPolicy && patientRef) {
+      partialMembership.access = [
+        {
+          policy: defaultPolicy,
+          parameter: [{ name: 'patient', valueReference: patientRef }],
+        },
+      ];
+    }
+  }
+
+  // Apply default membership policy for Practitioner invites, based on whether the member is
+  // an admin. Admins get the Admin default policy; everyone else gets the Practitioner default.
+  if (request.resourceType === 'Practitioner' && !partialMembership.accessPolicy && !partialMembership.access?.length) {
+    const defaultPolicy = getDefaultAccessPolicy(project, partialMembership.admin ? 'Admin' : 'Practitioner');
+    if (defaultPolicy) {
+      partialMembership.accessPolicy = defaultPolicy;
+    }
+  }
+
   if (request.forceNewMembership) {
     return createProjectMembership(systemRepo, user, project, profile, partialMembership);
   }
 
+  const membershipSearch: SearchRequest<ProjectMembership> = {
+    resourceType: 'ProjectMembership',
+    filters: [
+      { code: 'user', operator: Operator.EQUALS, value: getReferenceString(user) },
+      { code: 'project', operator: Operator.EQUALS, value: getReferenceString(project) },
+    ],
+  };
+
+  if (!request.upsert) {
+    const { resource: membership, outcome } = await systemRepo.conditionalCreate<ProjectMembership>(
+      {
+        ...partialMembership,
+        resourceType: 'ProjectMembership',
+        project: createReference(project),
+        user: createReference(user),
+        profile: createReference(profile),
+      },
+      membershipSearch
+    );
+    if (!isCreated(outcome)) {
+      throw new OperationOutcomeError(conflict('User is already a member of this project'));
+    }
+    return membership;
+  }
+
   // Upsert ProjectMembership resource to connect User to profile resource in the given Project
   const membership = await systemRepo.withTransaction(
-    async () => {
-      const existingMembership = await searchForExistingMembership(systemRepo, user, project);
+    async (txRepo) => {
+      const existingMembership = await searchForExistingMembership(txRepo, user, project);
       if (existingMembership) {
-        if (!request.upsert) {
-          throw new OperationOutcomeError(conflict('User is already a member of this project'));
-        }
-
         if (existingMembership.profile?.reference !== getReferenceString(profile)) {
           throw new OperationOutcomeError(
             conflict('User is already a member of this project with a different profile')
@@ -358,7 +520,7 @@ async function upsertProjectMembership(
 
         // Update the existing membership
         // Be careful to preserve the critical properties: id, project, user, and profile
-        return systemRepo.updateResource<ProjectMembership>({
+        return txRepo.updateResource<ProjectMembership>({
           ...existingMembership,
           ...partialMembership,
           resourceType: 'ProjectMembership',
@@ -368,10 +530,14 @@ async function upsertProjectMembership(
           profile: createReference(profile),
         });
       } else {
-        return createProjectMembership(systemRepo, user, project, profile, partialMembership);
+        return createProjectMembership(txRepo, user, project, profile, partialMembership);
       }
     },
-    { serializable: true }
+    {
+      resourceTypes: ['ProjectMembership', profile.resourceType],
+      source: 'upsertProjectMembership',
+      serializable: true,
+    }
   );
 
   return membership;
@@ -407,8 +573,8 @@ async function sendInviteEmail(
   resetPasswordUrl: string | undefined
 ): Promise<void> {
   const options: Mail.Options = { to: user.email };
-  if (existing) {
-    // Existing user
+  if (existing || !resetPasswordUrl) {
+    // Existing user, or a user who signs in through an external identity provider
     options.subject = `Medplum: Welcome to ${request.project.name}`;
     options.text = [
       `You were invited to ${request.project.name}`,
@@ -436,9 +602,12 @@ async function sendInviteEmail(
       '',
     ].join('\n');
   }
+  // A server-scoped user is shared with other projects, so their mail must not go through this project's SMTP
+  const emailProject = user.project?.reference === getReferenceString(request.project) ? request.project : undefined;
   try {
-    await sendEmail(systemRepo, options);
+    await sendEmail(systemRepo, options, emailProject);
   } catch (err) {
+    getLogger().warn('Invite email failed', { projectId: request.project.id, err: normalizeErrorString(err) });
     // A common error for new self-hosted Medplum servers is that SES is not configured.
     // A long time ago, we made the mistake of establishing a convention of HTTP 200 + OperationOutcome for this case.
     // To preserve this behavior, we throw an OperationOutcomeError with allOk ID.
@@ -452,7 +621,6 @@ async function sendInviteEmail(
           details: {
             text: 'Could not send email. Make sure you have AWS SES set up.',
           },
-          diagnostics: normalizeErrorString(err),
         },
       ],
     });
