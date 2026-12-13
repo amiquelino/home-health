@@ -28,6 +28,22 @@ jobs:
       - name: Typecheck — hh-fhir
         run: npm run typecheck --workspace=@hh/fhir
 
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --workspace=@hh/core --include-workspace-root
+
+      - name: Test — hh-core
+        run: npm run test --workspace=@hh/core
+
   lint:
     name: ESLint
     runs-on: ubuntu-latest
