@@ -41,6 +41,9 @@ export const HH_EXT = {
   SPECIALTY: `${BASE}/specialty`,
   DEFAULT_PRICE: `${BASE}/default-price`,
 
+  // Confirmation audit (AuditEvent) — preparing for the LLM step (Etapa 2)
+  DECIDED_BY: `${BASE}/decided-by`,
+
   // Tenant / SaaS
   OWNER_ID: `${BASE}/owner-id`,
   PROJECT_ID: `${BASE}/project-id`,

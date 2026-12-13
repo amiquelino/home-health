@@ -85,17 +85,57 @@ export async function fhirCreate<T>(
   return res.json();
 }
 
+/** Thrown by `fhirUpdate` on a 412 when `ifMatch` was given — the resource changed since it was read. */
+export class VersionConflictError extends Error {
+  constructor(resourceType: string, id: string) {
+    super(`FHIR version conflict on ${resourceType}/${id}`);
+    this.name = 'VersionConflictError';
+  }
+}
+
 export async function fhirUpdate<T>(
   resourceType: string,
   id: string,
   resource: T,
   projectId?: string,
+  ifMatch?: string,
 ): Promise<T> {
   const res = await medplumFetch(
     `/fhir/R4/${resourceType}/${id}`,
-    { method: 'PUT', body: JSON.stringify(resource) },
+    {
+      method: 'PUT',
+      body: JSON.stringify(resource),
+      ...(ifMatch && { headers: { 'If-Match': ifMatch } }),
+    },
     projectId,
   );
+  if (res.status === 412) throw new VersionConflictError(resourceType, id);
   if (!res.ok) throw new Error(`FHIR update error: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Conditional create: the server only creates the resource if no existing one matches the
+ * identifier. Use this instead of search-then-create for idempotent side-effect resources
+ * (e.g. the reschedule/review Task) — a repeated webhook delivery or a double click can't
+ * create a duplicate.
+ */
+export async function fhirCreateIfNoneExist<T>(
+  resourceType: string,
+  resource: T,
+  identifierSystem: string,
+  identifierValue: string,
+  projectId?: string,
+): Promise<T> {
+  const res = await medplumFetch(
+    `/fhir/R4/${resourceType}`,
+    {
+      method: 'POST',
+      body: JSON.stringify(resource),
+      headers: { 'If-None-Exist': `identifier=${identifierSystem}|${identifierValue}` },
+    },
+    projectId,
+  );
+  if (!res.ok) throw new Error(`FHIR conditional create error: ${res.status}`);
   return res.json();
 }

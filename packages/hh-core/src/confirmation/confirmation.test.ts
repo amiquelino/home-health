@@ -1,0 +1,144 @@
+import { describe, expect, it } from 'vitest';
+import { decide } from './decide';
+import { parseInboundIntent } from './parseIntent';
+import { isAutoReply, stripQuotedReply } from './replyText';
+import { mintConfirmationToken, verifyConfirmationToken } from './token';
+import type { AppointmentSnapshot } from './types';
+
+function pending(overrides: Partial<AppointmentSnapshot> = {}): AppointmentSnapshot {
+  return {
+    appointmentId: 'appt-1',
+    projectId: 'project-1',
+    start: '2026-12-20T10:00:00-03:00',
+    appointmentStatus: 'booked',
+    participantStatus: 'needs-action',
+    ...overrides,
+  };
+}
+
+describe('parseInboundIntent', () => {
+  it('recognizes a confirmation reply', () => {
+    expect(parseInboundIntent('Sim')).toBe('confirm');
+    expect(parseInboundIntent('  ok ')).toBe('confirm');
+  });
+
+  it('recognizes a reschedule reply', () => {
+    expect(parseInboundIntent('reagendar por favor')).toBe('reschedule');
+  });
+
+  it('recognizes a cancel reply, accents and all', () => {
+    expect(parseInboundIntent('não')).toBe('cancel');
+    expect(parseInboundIntent('cancelar')).toBe('cancel');
+  });
+
+  it('falls back to unknown for anything else', () => {
+    expect(parseInboundIntent('oi, tudo bem?')).toBe('unknown');
+  });
+});
+
+describe('decide', () => {
+  it('confirms a pending appointment', () => {
+    const result = decide('confirm', pending());
+    expect(result.action).toBe('confirmed');
+    expect(result.mutation).toEqual({ type: 'confirmParticipant' });
+  });
+
+  it('requests a reschedule without touching the appointment status directly', () => {
+    const result = decide('reschedule', pending());
+    expect(result.action).toBe('reschedule-requested');
+    expect(result.mutation).toEqual({ type: 'createTask', reason: 'reschedule' });
+  });
+
+  it('flags a cancel reply for staff review instead of cancelling outright', () => {
+    const result = decide('cancel', pending());
+    expect(result.action).toBe('cancel-flagged');
+    expect(result.mutation).toEqual({ type: 'createTask', reason: 'review' });
+  });
+
+  it('returns unknown for an unrecognized message, with no mutation', () => {
+    const result = decide('unknown', pending());
+    expect(result.action).toBe('unknown');
+    expect(result.mutation).toBeUndefined();
+  });
+
+  it('is idempotent: confirming an already-confirmed appointment is a no-op', () => {
+    const result = decide('confirm', pending({ participantStatus: 'accepted' }));
+    expect(result.action).toBe('already-confirmed');
+    expect(result.mutation).toBeUndefined();
+  });
+
+  it('never revives a cancelled appointment from a late confirm', () => {
+    const result = decide('confirm', pending({ appointmentStatus: 'cancelled' }));
+    expect(result.action).toBe('not-pending');
+    expect(result.mutation).toBeUndefined();
+  });
+});
+
+describe('stripQuotedReply', () => {
+  it('keeps only the text above a Gmail-style quote marker', () => {
+    const raw = 'Sim, confirmo!\n\nOn Tue, Dec 15, 2026, Clínica <no-reply@x> wrote:\n> lembrete...';
+    expect(stripQuotedReply(raw)).toBe('Sim, confirmo!');
+  });
+
+  it('keeps only the text above an Outlook PT-BR reply header', () => {
+    const raw = 'Pode reagendar\n\nDe: Clínica <no-reply@x>\nEnviado: terça-feira';
+    expect(stripQuotedReply(raw)).toBe('Pode reagendar');
+  });
+
+  it('keeps only the text above a signature delimiter', () => {
+    const raw = 'ok\n--\nEnviado do meu iPhone';
+    expect(stripQuotedReply(raw)).toBe('ok');
+  });
+});
+
+describe('isAutoReply', () => {
+  it('flags an Auto-Submitted header', () => {
+    expect(isAutoReply({ 'Auto-Submitted': 'auto-replied' })).toBe(true);
+  });
+
+  it('flags a bulk Precedence header', () => {
+    expect(isAutoReply({ Precedence: 'bulk' })).toBe(true);
+  });
+
+  it('does not flag an ordinary reply', () => {
+    expect(isAutoReply({ 'Content-Type': 'text/plain' })).toBe(false);
+  });
+});
+
+describe('confirmation token', () => {
+  const secret = 'test-secret';
+
+  it('round-trips a freshly minted token', () => {
+    const token = mintConfirmationToken(
+      { appointmentId: 'appt-1', projectId: 'project-1', start: '2026-12-20T10:00:00-03:00', exp: 9_999_999_999 },
+      secret
+    );
+    const result = verifyConfirmationToken(token, secret, 1_700_000_000);
+    expect(result.valid).toBe(true);
+    if (result.valid) {
+      expect(result.payload.appointmentId).toBe('appt-1');
+    }
+  });
+
+  it('rejects an expired token', () => {
+    const token = mintConfirmationToken(
+      { appointmentId: 'appt-1', projectId: 'project-1', start: '2026-12-20T10:00:00-03:00', exp: 1_000 },
+      secret
+    );
+    const result = verifyConfirmationToken(token, secret, 2_000);
+    expect(result).toEqual({ valid: false, reason: 'expired' });
+  });
+
+  it('rejects a token signed with a different secret', () => {
+    const token = mintConfirmationToken(
+      { appointmentId: 'appt-1', projectId: 'project-1', start: '2026-12-20T10:00:00-03:00', exp: 9_999_999_999 },
+      secret
+    );
+    const result = verifyConfirmationToken(token, 'wrong-secret', 1_700_000_000);
+    expect(result).toEqual({ valid: false, reason: 'bad-signature' });
+  });
+
+  it('rejects a malformed token', () => {
+    expect(verifyConfirmationToken('not-a-token', secret)).toEqual({ valid: false, reason: 'malformed' });
+  });
+});
