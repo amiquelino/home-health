@@ -2,9 +2,13 @@ import type { Appointment } from '@medplum/fhirtypes';
 import type { HHAppointment, AppointmentStatus } from '@hh/core';
 import { HH_EXT, getExtension } from '../extensions';
 
+// 'confirmed' is NOT a status on this map — it's not Appointment.status at all (FHIR R4 has
+// no "confirmed" appointment status, and 'arrived' means the patient physically showed up, a
+// different event). It's derived instead from the Patient participant's own `status` — see
+// `derivePatientParticipantStatus`/`deriveHHStatus` below. This keeps a future real check-in
+// flow free to use 'arrived' for what it actually means.
 const FHIR_STATUS_MAP: Record<string, AppointmentStatus> = {
   booked: 'scheduled',
-  arrived: 'confirmed',
   fulfilled: 'completed',
   cancelled: 'cancelled',
   noshow: 'no-show',
@@ -12,11 +16,23 @@ const FHIR_STATUS_MAP: Record<string, AppointmentStatus> = {
 
 const HH_TO_FHIR_STATUS: Record<AppointmentStatus, Appointment['status']> = {
   scheduled: 'booked',
-  confirmed: 'arrived',
+  confirmed: 'booked',
   completed: 'fulfilled',
   cancelled: 'cancelled',
   'no-show': 'noshow',
 };
+
+/** The Patient participant's FHIR `status` that represents "patient confirmed attendance". */
+function derivePatientParticipantStatus(status: AppointmentStatus): NonNullable<Appointment['participant']>[number]['status'] {
+  return status === 'confirmed' ? 'accepted' : 'needs-action';
+}
+
+function deriveHHStatus(fhir: Appointment, patientParticipantStatus?: string): AppointmentStatus {
+  if (fhir.status !== 'booked') {
+    return FHIR_STATUS_MAP[fhir.status] ?? 'scheduled';
+  }
+  return patientParticipantStatus === 'accepted' ? 'confirmed' : 'scheduled';
+}
 
 export function toFHIRAppointment(appt: HHAppointment): Appointment {
   const ext: Appointment['extension'] = [];
@@ -35,7 +51,7 @@ export function toFHIRAppointment(appt: HHAppointment): Appointment {
     participant: [
       {
         actor: { reference: `Patient/${appt.patientId}`, display: appt.patientName },
-        status: 'accepted',
+        status: derivePatientParticipantStatus(appt.status),
       },
       {
         actor: { reference: `Practitioner/${appt.practitionerId}`, display: appt.practitionerName },
@@ -46,8 +62,13 @@ export function toFHIRAppointment(appt: HHAppointment): Appointment {
   };
 }
 
+/** Finds the Patient participant entry on an Appointment — shared with the confirmation flow. */
+export function findPatientParticipant(fhir: Appointment): NonNullable<Appointment['participant']>[number] | undefined {
+  return fhir.participant?.find((p) => p.actor?.reference?.startsWith('Patient/'));
+}
+
 export function fromFHIRAppointment(fhir: Appointment): HHAppointment {
-  const patient = fhir.participant?.find((p) => p.actor?.reference?.startsWith('Patient/'));
+  const patient = findPatientParticipant(fhir);
   const practitioner = fhir.participant?.find((p) => p.actor?.reference?.startsWith('Practitioner/'));
 
   return {
@@ -58,7 +79,7 @@ export function fromFHIRAppointment(fhir: Appointment): HHAppointment {
     practitionerName: practitioner?.actor?.display ?? '',
     start: fhir.start ?? '',
     end: fhir.end ?? '',
-    status: FHIR_STATUS_MAP[fhir.status] ?? 'scheduled',
+    status: deriveHHStatus(fhir, patient?.status),
     notes: fhir.comment,
     isHomeVisit: getExtension(fhir as any, 'HOME_VISIT') === 'true',
     homeVisitAddress: getExtension(fhir as any, 'HOME_VISIT_ADDRESS'),

@@ -32,3 +32,8 @@ CI (`.github/workflows/pr-checks.yml`) runs typecheck, lint, and the e2e job on 
 
 - PR titles and descriptions in English, even though the product UI is Portuguese.
 - Don't treat `/mnt/c/home-health/ARCHITECTURE.md` as current — it's the original pre-build plan and is wrong in specifics (package list, Next version, route names, deploy target). Prefer reading this directory and `git log` over that doc.
+
+## Medplum
+
+Before planning or implementing Medplum features, read and follow
+`packages/docs/static/ai/medplum-rules.md`.

@@ -1,4 +1,6 @@
 import { formatDate, formatTime } from '@hh/core';
+import type { ConfirmationIntent } from '@hh/core';
+export { parseInboundIntent } from '@hh/core';
 
 export const templates = {
   appointmentReminder(p: {
@@ -32,12 +34,5 @@ Home Health 🏥`;
   },
 };
 
-export type InboundIntent = 'confirm' | 'reschedule' | 'cancel' | 'unknown';
-
-export function parseInboundIntent(text: string): InboundIntent {
-  const t = text.trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-  if (/^(sim|s|confirmo|ok)$/.test(t)) return 'confirm';
-  if (/^(reagendar|remarcar|outro dia|outra hora)/.test(t)) return 'reschedule';
-  if (/^(cancelar|nao|n)$/.test(t)) return 'cancel';
-  return 'unknown';
-}
+/** @deprecated use `ConfirmationIntent` from `@hh/core` — kept so existing imports keep working. */
+export type InboundIntent = ConfirmationIntent;

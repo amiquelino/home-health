@@ -28,6 +28,22 @@ jobs:
       - name: Typecheck — hh-fhir
         run: npm run typecheck --workspace=@hh/fhir
 
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --workspace=@hh/core --include-workspace-root
+
+      - name: Test — hh-core
+        run: npm run test --workspace=@hh/core
+
   lint:
     name: ESLint
     runs-on: ubuntu-latest
@@ -46,7 +62,10 @@ jobs:
 
   e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    # Pinned below ubuntu-latest: Playwright 1.60.0 doesn't support installing browsers on
+    # ubuntu-latest's current image (26.04) yet. Bump this once the installed @playwright/test
+    # version adds support, instead of tracking ubuntu-latest here.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
