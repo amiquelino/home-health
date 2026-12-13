@@ -62,7 +62,10 @@ jobs:
 
   e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    # Pinned below ubuntu-latest: Playwright 1.60.0 doesn't support installing browsers on
+    # ubuntu-latest's current image (26.04) yet. Bump this once the installed @playwright/test
+    # version adds support, instead of tracking ubuntu-latest here.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
