@@ -1,4 +1,3 @@
-import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { isAutoReply, parseInboundIntent, stripQuotedReply } from '@hh/core';
 import { AUDIT_SUBTYPE_SYSTEM } from '@hh/fhir';
@@ -7,6 +6,7 @@ import { fhirSearch } from '@/lib/medplum-client';
 import { applyConfirmationAction, peekTokenAppointment } from '@/lib/confirmation';
 import { renderAckEmail } from '@/lib/emailTemplates';
 import { getEmailProvider } from '@/lib/email';
+import { safeCompare } from '@/lib/safe-compare';
 
 /**
  * Inbound e-mail webhook. The payload shape below (`to`/`text`/`headers`/`from`) is a
@@ -32,12 +32,6 @@ function parsePayload(body: unknown): InboundEmailPayload {
   };
 }
 
-function timingSafeSecretEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
-}
-
 /** Recipient looks like `confirm+<token>@domain`. */
 function extractToken(to: string): string | undefined {
   const match = /^confirm\+([^@]+)@/i.exec(to.trim());
@@ -54,9 +48,8 @@ async function hasPriorUnknownReply(appointmentId: string, projectId: string): P
 }
 
 export async function POST(req: NextRequest) {
-  const secret = req.headers.get('x-webhook-secret') ?? '';
-  const expected = process.env.WEBHOOK_SECRET ?? '';
-  if (!expected || !timingSafeSecretEqual(secret, expected)) {
+  const secret = req.headers.get('x-webhook-secret');
+  if (!safeCompare(secret, process.env.WEBHOOK_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
