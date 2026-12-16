@@ -6,6 +6,7 @@ import {
   hashMessageId,
   peekTokenAppointment,
   recordReplyReceived,
+  shouldAcknowledge,
 } from '@/lib/confirmation';
 import { renderAckEmail } from '@/lib/emailTemplates';
 import { getEmailProvider } from '@/lib/email';
@@ -84,9 +85,8 @@ export async function POST(req: NextRequest) {
     const result = await applyReplyText(token, body);
     if (!result.ok) return;
 
-    // Cap the automatic "we didn't understand" reply to one per appointment — best-effort (a race
-    // could still send two), which is fine: it's a UX nicety, not a safety requirement.
-    if (result.decision.action === 'unknown' && history.hadUnknownReply) return;
+    // Best-effort (a race could still send two) — it bounds an auto-reply loop, it isn't a lock.
+    if (!shouldAcknowledge(result.decision.action, history)) return;
 
     if (payload.from) {
       const ack = renderAckEmail(result.decision.templateKey);

@@ -200,10 +200,11 @@ async function applyDecision(
 
 export interface ReplyHistory {
   messageIdHashes: Set<string>;
-  hadUnknownReply: boolean;
+  /** Audit subtypes already recorded for this appointment. */
+  subtypes: Set<string>;
 }
 
-/** What the inbound webhook needs to dedupe redeliveries and cap "didn't understand" replies. */
+/** What the inbound webhook needs to dedupe redeliveries and cap acknowledgements. */
 export async function getReplyHistory(appointmentId: string, projectId: string): Promise<ReplyHistory> {
   const events = await fhirSearch<AuditEvent>(
     'AuditEvent',
@@ -214,12 +215,26 @@ export async function getReplyHistory(appointmentId: string, projectId: string):
     e.subtype?.some((s) => s.system === AUDIT_SUBTYPE_SYSTEM && s.code === code) ?? false;
 
   const messageIdHashes = new Set<string>();
+  const subtypes = new Set<string>();
   for (const e of events) {
+    for (const s of e.subtype ?? []) {
+      if (s.system === AUDIT_SUBTYPE_SYSTEM && s.code) subtypes.add(s.code);
+    }
     if (!hasSubtype(e, 'reply-received')) continue;
     const hash = e.extension?.find((x) => x.url === HH_EXT.MESSAGE_ID_HASH)?.valueString;
     if (hash) messageIdHashes.add(hash);
   }
-  return { messageIdHashes, hadUnknownReply: events.some((e) => hasSubtype(e, 'intent-unknown')) };
+  return { messageIdHashes, subtypes };
+}
+
+/**
+ * At most one acknowledgement per kind of outcome per appointment. An auto-responder that slips
+ * past `isAutoReply` sends a new Message-ID each time, so without this cap a handoff or
+ * "didn't understand" ack could ping-pong with it indefinitely.
+ */
+export function shouldAcknowledge(action: ConfirmationAction, history: ReplyHistory): boolean {
+  const subtype = AUDIT_SUBTYPE_BY_ACTION[action];
+  return !subtype || !history.subtypes.has(subtype);
 }
 
 export function hashMessageId(messageId: string): string {

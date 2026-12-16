@@ -21,8 +21,9 @@ export const GET = withAuth(async (_req, session) => {
   const resources = await fhirSearch<Task | Appointment>(
     'Task',
     {
+      // Filtered to confirmation Tasks below, by Task.code, rather than with a system-only `code`
+      // search whose server-side handling we haven't verified.
       status: 'requested',
-      code: `${CONFIRMATION_TASK_SYSTEM}|`,
       _include: 'Task:focus',
       _sort: '-authored-on',
       _count: '100',
