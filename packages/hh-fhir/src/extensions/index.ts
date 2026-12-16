@@ -41,8 +41,10 @@ export const HH_EXT = {
   SPECIALTY: `${BASE}/specialty`,
   DEFAULT_PRICE: `${BASE}/default-price`,
 
-  // Confirmation audit (AuditEvent) — preparing for the LLM step (Etapa 2)
+  // Confirmation audit (AuditEvent)
   DECIDED_BY: `${BASE}/decided-by`,
+  DECIDED_REASON: `${BASE}/decided-reason`,
+  MESSAGE_ID_HASH: `${BASE}/message-id-hash`,
 
   // Tenant / SaaS
   OWNER_ID: `${BASE}/owner-id`,

@@ -50,6 +50,7 @@ const ACK_SUBJECT: Record<ConfirmationTemplateKey, string> = {
   confirmed: 'Consulta confirmada',
   'reschedule-ack': 'Pedido de reagendamento recebido',
   'flagged-ack': 'Recebemos sua mensagem',
+  'handoff-ack': 'Recebemos sua mensagem',
   'unknown-ack': 'Não entendemos sua resposta',
   'already-done': 'Esta consulta já foi atualizada',
 };
@@ -59,6 +60,7 @@ const ACK_BODY: Record<ConfirmationTemplateKey, string> = {
   'reschedule-ack':
     'Recebemos seu pedido de reagendamento. A clínica vai entrar em contato para combinar um novo horário.',
   'flagged-ack': 'Recebemos sua mensagem e um responsável da clínica vai entrar em contato.',
+  'handoff-ack': 'Recebemos sua mensagem — nossa equipe vai te responder em breve.',
   'unknown-ack':
     'Não conseguimos entender sua resposta. Responda apenas "sim" para confirmar ou "reagendar" para remarcar, ou entre em contato com a clínica.',
   'already-done': 'Esta consulta já tinha um status diferente de pendente — nenhuma mudança foi feita.',

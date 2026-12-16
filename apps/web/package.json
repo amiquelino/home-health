@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
-    "test:e2e:report": "playwright show-report"
+    "test:e2e:report": "playwright show-report",
+    "eval:agent": "tsx scripts/eval-confirmation-agent.ts"
   },
   "dependencies": {
     "@hh/billing": "*",

@@ -7,8 +7,12 @@ export interface BuildAuditEventParams {
   appointmentId: string;
   /** FHIR AuditEvent.outcome: '0' success (default), '4' minor failure. */
   outcome?: '0' | '4';
-  /** Who decided the action — always 'rule' in this stage; the place the LLM step plugs into later. */
+  /** Who decided the action. */
   decidedBy?: 'rule' | 'llm' | 'human';
+  /** Short enum code for why — never free text. */
+  reasonCode?: string;
+  /** Hash of the inbound message's Message-ID, for redelivery dedupe — never the raw header. */
+  messageIdHash?: string;
   /** ISO datetime; defaults to now. Injectable so tests don't depend on the clock. */
   recorded?: string;
 }
@@ -22,7 +26,19 @@ const SYSTEM_AGENT_DISPLAY = 'Home Health app (automated)';
  * records the outcome, never the message text, e-mail address, or token.
  */
 export function buildAuditEvent(params: BuildAuditEventParams): AuditEvent {
-  const { subtype, appointmentId, outcome = '0', decidedBy = 'rule', recorded = new Date().toISOString() } = params;
+  const {
+    subtype,
+    appointmentId,
+    outcome = '0',
+    decidedBy = 'rule',
+    reasonCode,
+    messageIdHash,
+    recorded = new Date().toISOString(),
+  } = params;
+
+  const extension: AuditEvent['extension'] = [{ url: HH_EXT.DECIDED_BY, valueString: decidedBy }];
+  if (reasonCode) extension.push({ url: HH_EXT.DECIDED_REASON, valueString: reasonCode });
+  if (messageIdHash) extension.push({ url: HH_EXT.MESSAGE_ID_HASH, valueString: messageIdHash });
 
   return {
     resourceType: 'AuditEvent',
@@ -49,6 +65,6 @@ export function buildAuditEvent(params: BuildAuditEventParams): AuditEvent {
         what: { reference: `Appointment/${appointmentId}` },
       },
     ],
-    extension: [{ url: HH_EXT.DECIDED_BY, valueString: decidedBy }],
+    extension,
   };
 }

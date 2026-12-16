@@ -13,7 +13,10 @@ export const proxy = auth((req) => {
     pathname.startsWith('/signup') ||
     pathname.startsWith('/api/auth') ||
     pathname.startsWith('/api/users') ||
-    pathname.startsWith('/api/webhooks');
+    pathname.startsWith('/api/webhooks') ||
+    // Patients open reminder links without an account; the signed token is the credential.
+    pathname.startsWith('/confirm/') ||
+    pathname.startsWith('/api/public/');
 
   if (!isLoggedIn && !isPublic) {
     const loginUrl = new URL('/login', req.nextUrl.origin);

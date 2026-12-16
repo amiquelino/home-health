@@ -1,0 +1,19 @@
+# Local model server for the confirmation agent (Etapa 2a). Kept out of the root
+# docker-compose.yml, which is upstream Medplum's and would conflict on every upstream sync.
+#
+#   docker compose -f apps/web/docker-compose.agent.yml up -d
+#   docker compose -f apps/web/docker-compose.agent.yml exec ollama ollama pull qwen3:4b
+#
+# Then set CONFIRMATION_AGENT_ENABLED=true (and, if not on the default port,
+# CONFIRMATION_AGENT_OLLAMA_URL) and run `npm run eval:agent --workspace=@hh/web`.
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - '11434:11434'
+    volumes:
+      - ollama-models:/root/.ollama
+
+volumes:
+  ollama-models:
