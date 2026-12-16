@@ -41,4 +41,4 @@ When this happens, find out which case `<pkg>` falls into:
 
 Should installs drop `legacy-peer-deps`, so that a real peer conflict shows up as a readable
 `ERESOLVE` error at install time? Doing so may expose other peer mismatches that the flag
-hides today. This hasn't been looked into yet.
+hides today. Tracked in [#37](https://github.com/amiquelino/home-health/issues/37).
