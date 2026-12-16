@@ -1,0 +1,17 @@
+# Every background service local development needs, in one file:
+#   - Postgres + Valkey for the local Medplum server (root docker-compose.yml, upstream Medplum's)
+#   - Ollama for the confirmation agent — only with `--profile agent`, since it needs ~3 GB of RAM
+#
+#   docker compose -f apps/web/docker-compose.dev.yml up -d                  # Medplum services
+#   docker compose -f apps/web/docker-compose.dev.yml --profile agent up -d  # + Ollama
+#
+# Usually started by apps/web/dev.sh. The root file is included, not edited, so upstream syncs
+# don't conflict. Needs Docker Compose v2.20+ (for `include`).
+
+# Same project name the root file gets when run on its own, so the existing Postgres volume (and
+# its data) is reused instead of a fresh, empty one.
+name: home-health
+
+include:
+  - ../../docker-compose.yml
+  - ./docker-compose.agent.yml
