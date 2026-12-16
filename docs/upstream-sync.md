@@ -7,7 +7,11 @@ checklist of things that have actually gone wrong in past syncs.
 
 1. Branch from `main` as `upstream-sync/YYYY-MM-DD` and merge `upstream/main`.
 2. Resolve conflicts:
-   - `.github/workflows/*` files that upstream modified but this fork deleted: re-delete them.
+   - `.github/workflows/*`: this fork runs only its own `pr-checks.yml`. Delete every other
+     workflow upstream brings in, whether it shows up as a conflict (modified upstream, deleted
+     here) or as a new file. Past examples: the `vouch-*.yml` and `renovate.yml` workflows,
+     plus the config files only they read (`.github/VOUCHED.td`,
+     `.github/pr-unvouched-message`, `.github/renovate.json`), removed in #40.
    - `package-lock.json`: regenerate it from scratch with `npm install` instead of hand-merging.
 3. **Build `apps/web` locally before opening the PR:**
 
