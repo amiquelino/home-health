@@ -3,8 +3,14 @@ import { CLASSIFICATION_SCHEMA, interpretClassification, type AgentDecision } fr
 const DEFAULT_MODEL = 'qwen3:4b';
 const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
 // CPU inference on a 4B model can take several seconds; this runs after the webhook has already
-// answered, so the bound only protects against a hung model server.
-const TIMEOUT_MS = 30_000;
+// answered, so the bound only protects against a hung model server. Overridable for slow hosts
+// (and for evals that measure quality apart from local speed).
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+function timeoutMs(): number {
+  const value = Number(process.env.CONFIRMATION_AGENT_TIMEOUT_MS);
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+}
 // Long replies are rarely a plain yes/no, and the prompt length drives CPU time.
 const MAX_TEXT_CHARS = 1_000;
 
@@ -46,7 +52,7 @@ async function requestClassification(text: string, appointmentStart: string, mod
     const res = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs()),
       body: JSON.stringify({
         model,
         stream: false,
