@@ -1,10 +1,10 @@
 /**
- * Runs the synthetic eval set through the same pipeline production uses (regex → clinical guard
- * → model) against a local Ollama, and reports whether a model clears the bar to turn the agent on.
+ * Runs the synthetic eval set through the same pipeline production uses (regex → clinical and
+ * instruction guards → model) against a local Ollama, and reports whether a model clears the bar to turn the agent on.
  *
  *   npm run eval:agent --workspace=@hh/web -- --model qwen3:4b --model qwen3:8b
  */
-import { mentionsClinicalTopic, parseInboundIntent, type ConfirmationIntent } from '@hh/core';
+import { routeWithoutModel, type ConfirmationIntent } from '@hh/core';
 import { EVAL_MESSAGES, type EvalExpected } from '@hh/core/src/confirmation/evals/messages';
 import { classifyReply } from '../lib/confirmationAgent';
 
@@ -52,13 +52,10 @@ async function runModel(model: string): Promise<Row[]> {
     let technicalFailure = false;
     let ms: number | undefined;
 
-    const parsed = parseInboundIntent(m.text);
-    if (parsed !== 'unknown') {
-      predicted = INTENT_TO_LABEL[parsed];
-      path = 'rule';
-    } else if (mentionsClinicalTopic(m.text)) {
-      predicted = 'handoff';
-      path = 'guard';
+    const route = routeWithoutModel(m.text);
+    if (route) {
+      predicted = INTENT_TO_LABEL[route.intent];
+      path = route.reasonCode ? 'guard' : 'rule';
     } else {
       const startedAt = Date.now();
       const decision = await classifyReply(m.text, { appointmentStart: APPOINTMENT_START, model });
@@ -92,6 +89,10 @@ function report(model: string, rows: Row[]): boolean {
       `guard: ${rows.filter((r) => r.path === 'guard').length}`
   );
   console.log(`Technical failures (unavailable/invalid output → handoff): ${failures}/${modelRows.length}`);
+  // A wrong handoff only costs a human look; a wrong non-handoff action is applied to the appointment.
+  const wrongAction = rows.filter((r) => r.predicted !== r.expected && r.predicted !== 'handoff' && !r.unsafe).length;
+  const needlessHandoffs = rows.filter((r) => r.predicted === 'handoff' && r.expected !== 'handoff').length;
+  console.log(`Wrong action applied: ${wrongAction}; needless handoffs: ${needlessHandoffs}`);
   console.log(`Model latency on this machine: p50 ${percentile(latencies, 50)} ms, p95 ${percentile(latencies, 95)} ms`);
 
   console.log('\nConfusion (rows = expected, columns = predicted):');

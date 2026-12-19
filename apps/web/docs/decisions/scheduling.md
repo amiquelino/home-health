@@ -95,6 +95,11 @@ Reason: no budget for a paid LLM; self-hosting also keeps patient text on our ow
 so there's no international data transfer to justify under LGPD.
 Guardrails:
 - A deterministic PT-BR clinical-term guard runs before the model; clinical text never reaches it.
+- A deterministic instruction guard does the same for replies that imitate instructions or the
+  model's output format (JSON, `key=value`, role labels, "ignore as instruções", other patients'
+  appointments). Added after the first real eval: `qwen3:4b` obeyed two such replies and confirmed
+  — prompt wording alone doesn't hold a 4B model. Both guards share `routeWithoutModel`, which the
+  eval also uses.
 - The model never acts: its answer becomes a `ConfirmationIntent` that goes through the same
   `decide()` → idempotent mutation → `AuditEvent` path as Etapa 1. Nothing cancels automatically.
 - The model is called only after the token verifies and the appointment is still pending.
@@ -106,7 +111,7 @@ Guardrails:
   200, and processes in `after()` because CPU inference can outlast a provider's redelivery timeout.
 - `AuditEvent` records `decidedBy` (`rule`/`llm`) and a short reason code — never message text.
 Off by default: `CONFIRMATION_AGENT_ENABLED`.
-Implementation: `packages/hh-core/src/confirmation/{clinicalGuard,agentDecision}.ts`,
+Implementation: `packages/hh-core/src/confirmation/{clinicalGuard,injectionGuard,preModel,agentDecision}.ts`,
 `apps/web/lib/confirmationAgent.ts`, `apps/web/lib/confirmation.ts#applyReplyText`.
 Evaluation: `packages/hh-core/src/confirmation/evals/messages.ts` (synthetic only) run by
 `npm run eval:agent --workspace=@hh/web`. Bar to enable: zero unsafe errors (a `confirm` that

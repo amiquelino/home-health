@@ -4,4 +4,6 @@ export * from './parseIntent';
 export * from './replyText';
 export * from './token';
 export * from './clinicalGuard';
+export * from './injectionGuard';
+export * from './preModel';
 export * from './agentDecision';

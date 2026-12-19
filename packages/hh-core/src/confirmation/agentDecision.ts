@@ -14,7 +14,12 @@ export const MODEL_REASON_CODES = [
 export type ModelReasonCode = (typeof MODEL_REASON_CODES)[number];
 
 /** Reasons set by our own code, never by the model. */
-export type SystemReasonCode = 'clinical' | 'model-unavailable' | 'invalid-output' | 'low-confidence';
+export type SystemReasonCode =
+  | 'clinical'
+  | 'suspicious-input'
+  | 'model-unavailable'
+  | 'invalid-output'
+  | 'low-confidence';
 export type AgentReasonCode = ModelReasonCode | SystemReasonCode;
 
 /**

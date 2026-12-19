@@ -3,9 +3,8 @@ import { createHash } from 'node:crypto';
 import type { Appointment, AuditEvent, Task } from '@medplum/fhirtypes';
 import {
   decide,
-  mentionsClinicalTopic,
   mintConfirmationToken,
-  parseInboundIntent,
+  routeWithoutModel,
   verifyConfirmationToken,
   type AgentReasonCode,
   type ConfirmationAction,
@@ -164,16 +163,15 @@ export async function applyReplyText(token: string, rawText: string): Promise<Ap
 }
 
 /**
- * Channel-agnostic: rule first, then the clinical guard (clinical text never reaches the model),
- * then the model only if enabled.
+ * Channel-agnostic: rule and guards first (clinical or instruction-like text never reaches the
+ * model), then the model only if enabled.
  */
 export async function resolveIntent(
   text: string,
   ctx: { appointmentStart: string }
 ): Promise<DecisionMeta & { intent: ConfirmationIntent }> {
-  const parsed = parseInboundIntent(text);
-  if (parsed !== 'unknown') return { intent: parsed, decidedBy: 'rule' };
-  if (mentionsClinicalTopic(text)) return { intent: 'handoff', decidedBy: 'rule', reasonCode: 'clinical' };
+  const route = routeWithoutModel(text);
+  if (route) return { ...route, decidedBy: 'rule' };
   if (!isConfirmationAgentEnabled()) return { intent: 'unknown', decidedBy: 'rule' };
 
   const { intent, reasonCode } = await classifyReply(text, ctx);
