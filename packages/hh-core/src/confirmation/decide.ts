@@ -44,6 +44,14 @@ export function decide(intent: ConfirmationIntent, snapshot: AppointmentSnapshot
         mutation: { type: 'createTask', reason: 'review' },
       };
 
+    case 'handoff':
+      return {
+        action: 'handed-off',
+        templateKey: 'handoff-ack',
+        params,
+        mutation: { type: 'createTask', reason: 'handoff' },
+      };
+
     case 'unknown':
     default:
       return { action: 'unknown', templateKey: 'unknown-ack', params };

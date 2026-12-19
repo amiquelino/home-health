@@ -1,9 +1,13 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { isAutoReply, parseInboundIntent, stripQuotedReply } from '@hh/core';
-import { AUDIT_SUBTYPE_SYSTEM } from '@hh/fhir';
-import type { AuditEvent } from '@medplum/fhirtypes';
-import { fhirSearch } from '@/lib/medplum-client';
-import { applyConfirmationAction, peekTokenAppointment } from '@/lib/confirmation';
+import { after, NextRequest, NextResponse } from 'next/server';
+import { isAutoReply, stripQuotedReply } from '@hh/core';
+import {
+  applyReplyText,
+  getReplyHistory,
+  hashMessageId,
+  peekTokenAppointment,
+  recordReplyReceived,
+  shouldAcknowledge,
+} from '@/lib/confirmation';
 import { renderAckEmail } from '@/lib/emailTemplates';
 import { getEmailProvider } from '@/lib/email';
 import { safeCompare } from '@/lib/safe-compare';
@@ -38,13 +42,9 @@ function extractToken(to: string): string | undefined {
   return match?.[1];
 }
 
-async function hasPriorUnknownReply(appointmentId: string, projectId: string): Promise<boolean> {
-  const events = await fhirSearch<AuditEvent>(
-    'AuditEvent',
-    { entity: `Appointment/${appointmentId}` },
-    projectId
-  );
-  return events.some((e) => e.subtype?.some((s) => s.system === AUDIT_SUBTYPE_SYSTEM && s.code === 'intent-unknown'));
+function getHeader(headers: Record<string, string>, name: string): string | undefined {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name);
+  return key ? headers[key] : undefined;
 }
 
 export async function POST(req: NextRequest) {
@@ -62,39 +62,43 @@ export async function POST(req: NextRequest) {
   }
 
   const token = extractToken(payload.to);
-  if (!token) {
+  const resolved = token ? peekTokenAppointment(token) : undefined;
+  if (!token || !resolved) {
     return NextResponse.json({ ok: true });
   }
+  const { appointmentId, projectId } = resolved;
 
-  const resolved = peekTokenAppointment(token);
+  // The model isn't deterministic, so a provider redelivering the same e-mail could otherwise
+  // turn into a second, different action.
+  const messageId = getHeader(payload.headers, 'message-id');
+  const messageIdHash = messageId ? hashMessageId(messageId) : undefined;
+  const history = await getReplyHistory(appointmentId, projectId);
+  if (messageIdHash && history.messageIdHashes.has(messageIdHash)) {
+    return NextResponse.json({ ok: true });
+  }
+  await recordReplyReceived(appointmentId, projectId, messageIdHash);
+
   const body = stripQuotedReply(payload.text);
-  const intent = parseInboundIntent(body);
 
-  const alreadyRepliedUnknown =
-    intent === 'unknown' && resolved ? await hasPriorUnknownReply(resolved.appointmentId, resolved.projectId) : false;
+  // CPU inference can outlast how long e-mail providers wait before redelivering, so answer first.
+  after(async () => {
+    const result = await applyReplyText(token, body);
+    if (!result.ok) return;
 
-  const result = await applyConfirmationAction(token, intent);
-  if (!result.ok) {
-    return NextResponse.json({ ok: true });
-  }
+    // Best-effort (a race could still send two) — it bounds an auto-reply loop, it isn't a lock.
+    if (!shouldAcknowledge(result.decision.action, history)) return;
 
-  // Cap the automatic "we didn't understand" reply to one per appointment — best-effort (a race
-  // could still send two), which is fine here: it's a UX nicety, not a safety/idempotency
-  // requirement like the confirm/cancel state machine itself.
-  if (intent === 'unknown' && alreadyRepliedUnknown) {
-    return NextResponse.json({ ok: true });
-  }
-
-  if (payload.from) {
-    const ack = renderAckEmail(result.decision.templateKey);
-    await getEmailProvider().send({
-      to: payload.from,
-      subject: ack.subject,
-      text: ack.text,
-      html: ack.html,
-      replyTo: payload.to,
-    });
-  }
+    if (payload.from) {
+      const ack = renderAckEmail(result.decision.templateKey);
+      await getEmailProvider().send({
+        to: payload.from,
+        subject: ack.subject,
+        text: ack.text,
+        html: ack.html,
+        replyTo: payload.to,
+      });
+    }
+  });
 
   return NextResponse.json({ ok: true });
 }

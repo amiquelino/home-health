@@ -4,15 +4,27 @@ import type { Appointment, AuditEvent, Task } from '@medplum/fhirtypes';
 import {
   decide,
   mintConfirmationToken,
+  routeWithoutModel,
   verifyConfirmationToken,
+  type AgentReasonCode,
   type ConfirmationAction,
   type ConfirmationDecision,
   type ConfirmationIntent,
+  type ConfirmationTaskReason,
   type ConfirmationTokenPayload,
   type AppointmentSnapshot,
 } from '@hh/core';
-import { buildAuditEvent, findPatientParticipant, type AuditSubtype } from '@hh/fhir';
-import { fhirCreate, fhirCreateIfNoneExist, fhirGet, fhirUpdate, VersionConflictError } from './medplum-client';
+import {
+  AUDIT_SUBTYPE_SYSTEM,
+  CONFIRMATION_TASK_LABELS,
+  CONFIRMATION_TASK_SYSTEM,
+  HH_EXT,
+  buildAuditEvent,
+  findPatientParticipant,
+  type AuditSubtype,
+} from '@hh/fhir';
+import { classifyReply, isConfirmationAgentEnabled } from './confirmationAgent';
+import { fhirCreate, fhirCreateIfNoneExist, fhirGet, fhirSearch, fhirUpdate, VersionConflictError } from './medplum-client';
 
 // 14 days is generous relative to typical lead time, but bounded — an abandoned link eventually
 // stops working instead of staying valid forever.
@@ -116,12 +128,62 @@ export async function getConfirmationSummary(token: string): Promise<SummaryResu
 
 export type ApplyResult = { ok: true; decision: ConfirmationDecision } | { ok: false; reason: LoadFailureReason };
 
-/** Applies a patient's intent (button click or parsed e-mail reply) — the only path that mutates. */
+export interface DecisionMeta {
+  decidedBy: 'rule' | 'llm' | 'human';
+  reasonCode?: AgentReasonCode;
+}
+
+/** Applies an explicit intent (a button click on the public page). */
 export async function applyConfirmationAction(token: string, intent: ConfirmationIntent): Promise<ApplyResult> {
+  const loaded = await loadVerifiedAppointment(token);
+  if (!loaded.ok) return loaded;
+  const decision = await applyDecision(loaded.payload, loaded.appointment, intent, { decidedBy: 'rule' });
+  return { ok: true, decision };
+}
+
+/**
+ * Applies a free-text reply. The intent is only resolved — and the model only consulted — once
+ * the token checks out and the appointment is still pending, so a forged link or a late reply
+ * never costs an inference.
+ */
+export async function applyReplyText(token: string, rawText: string): Promise<ApplyResult> {
   const loaded = await loadVerifiedAppointment(token);
   if (!loaded.ok) return loaded;
 
   const { payload, appointment } = loaded;
+  const snapshot = toSnapshot(payload, appointment);
+  if (snapshot.appointmentStatus !== 'booked') {
+    const decision = await applyDecision(payload, appointment, 'unknown', { decidedBy: 'rule' });
+    return { ok: true, decision };
+  }
+
+  const { intent, ...meta } = await resolveIntent(rawText, { appointmentStart: snapshot.start });
+  const decision = await applyDecision(payload, appointment, intent, meta);
+  return { ok: true, decision };
+}
+
+/**
+ * Channel-agnostic: rule and guards first (clinical or instruction-like text never reaches the
+ * model), then the model only if enabled.
+ */
+export async function resolveIntent(
+  text: string,
+  ctx: { appointmentStart: string }
+): Promise<DecisionMeta & { intent: ConfirmationIntent }> {
+  const route = routeWithoutModel(text);
+  if (route) return { ...route, decidedBy: 'rule' };
+  if (!isConfirmationAgentEnabled()) return { intent: 'unknown', decidedBy: 'rule' };
+
+  const { intent, reasonCode } = await classifyReply(text, ctx);
+  return { intent, decidedBy: 'llm', reasonCode };
+}
+
+async function applyDecision(
+  payload: ConfirmationTokenPayload,
+  appointment: Appointment,
+  intent: ConfirmationIntent,
+  meta: DecisionMeta
+): Promise<ConfirmationDecision> {
   let decision = decide(intent, toSnapshot(payload, appointment));
 
   if (decision.mutation?.type === 'confirmParticipant') {
@@ -130,8 +192,56 @@ export async function applyConfirmationAction(token: string, intent: Confirmatio
     await createConfirmationTask(payload, decision.mutation.reason);
   }
 
-  await recordAudit(decision.action, payload.appointmentId, payload.projectId);
-  return { ok: true, decision };
+  await recordAudit(decision.action, payload.appointmentId, payload.projectId, meta);
+  return decision;
+}
+
+export interface ReplyHistory {
+  messageIdHashes: Set<string>;
+  /** Audit subtypes already recorded for this appointment. */
+  subtypes: Set<string>;
+}
+
+/** What the inbound webhook needs to dedupe redeliveries and cap acknowledgements. */
+export async function getReplyHistory(appointmentId: string, projectId: string): Promise<ReplyHistory> {
+  const events = await fhirSearch<AuditEvent>(
+    'AuditEvent',
+    { entity: `Appointment/${appointmentId}`, _count: '100' },
+    projectId
+  );
+  const hasSubtype = (e: AuditEvent, code: AuditSubtype): boolean =>
+    e.subtype?.some((s) => s.system === AUDIT_SUBTYPE_SYSTEM && s.code === code) ?? false;
+
+  const messageIdHashes = new Set<string>();
+  const subtypes = new Set<string>();
+  for (const e of events) {
+    for (const s of e.subtype ?? []) {
+      if (s.system === AUDIT_SUBTYPE_SYSTEM && s.code) subtypes.add(s.code);
+    }
+    if (!hasSubtype(e, 'reply-received')) continue;
+    const hash = e.extension?.find((x) => x.url === HH_EXT.MESSAGE_ID_HASH)?.valueString;
+    if (hash) messageIdHashes.add(hash);
+  }
+  return { messageIdHashes, subtypes };
+}
+
+/**
+ * At most one acknowledgement per kind of outcome per appointment. An auto-responder that slips
+ * past `isAutoReply` sends a new Message-ID each time, so without this cap a handoff or
+ * "didn't understand" ack could ping-pong with it indefinitely.
+ */
+export function shouldAcknowledge(action: ConfirmationAction, history: ReplyHistory): boolean {
+  const subtype = AUDIT_SUBTYPE_BY_ACTION[action];
+  return !subtype || !history.subtypes.has(subtype);
+}
+
+export function hashMessageId(messageId: string): string {
+  return createHash('sha256').update(messageId.trim()).digest('hex');
+}
+
+/** Written before the reply is processed, so a crash mid-processing leaves a visible trace. */
+export async function recordReplyReceived(appointmentId: string, projectId: string, messageIdHash?: string): Promise<void> {
+  await recordAudit('reply-received', appointmentId, projectId, { decidedBy: 'rule', messageIdHash });
 }
 
 /** Records that a reminder was sent — called by the send-reminder route, not by this module's own flow. */
@@ -191,7 +301,7 @@ async function confirmParticipantWithRetry(
   return decide(intent, toSnapshot(payload, current));
 }
 
-async function createConfirmationTask(payload: ConfirmationTokenPayload, reason: 'reschedule' | 'review'): Promise<void> {
+async function createConfirmationTask(payload: ConfirmationTokenPayload, reason: ConfirmationTaskReason): Promise<void> {
   // Bound to `start` too, so a reschedule (new token, new `start`) doesn't dedupe against a
   // stale request tied to the old time.
   const identifierValue = createHash('sha256').update(`${payload.appointmentId}:${reason}:${payload.start}`).digest('hex');
@@ -201,7 +311,10 @@ async function createConfirmationTask(payload: ConfirmationTokenPayload, reason:
     status: 'requested',
     intent: 'order',
     identifier: [{ system: TASK_IDENTIFIER_SYSTEM, value: identifierValue }],
-    code: { text: reason === 'reschedule' ? 'Pedido de reagendamento' : 'Revisar resposta do paciente' },
+    code: {
+      coding: [{ system: CONFIRMATION_TASK_SYSTEM, code: reason }],
+      text: CONFIRMATION_TASK_LABELS[reason],
+    },
     focus: { reference: `Appointment/${payload.appointmentId}` },
     authoredOn: new Date().toISOString(),
   };
@@ -214,13 +327,19 @@ const AUDIT_SUBTYPE_BY_ACTION: Partial<Record<ConfirmationAction, AuditSubtype>>
   'already-confirmed': 'already-confirmed',
   'reschedule-requested': 'reschedule-requested',
   'cancel-flagged': 'review-flagged',
+  'handed-off': 'handed-off',
   unknown: 'intent-unknown',
   'not-pending': 'not-pending',
 };
 
-async function recordAudit(action: ConfirmationAction | 'reminder-sent', appointmentId: string, projectId: string): Promise<void> {
-  const subtype = action === 'reminder-sent' ? 'reminder-sent' : AUDIT_SUBTYPE_BY_ACTION[action];
+async function recordAudit(
+  action: ConfirmationAction | 'reminder-sent' | 'reply-received',
+  appointmentId: string,
+  projectId: string,
+  meta: Partial<DecisionMeta> & { messageIdHash?: string } = {}
+): Promise<void> {
+  const subtype = action === 'reminder-sent' || action === 'reply-received' ? action : AUDIT_SUBTYPE_BY_ACTION[action];
   if (!subtype) return;
-  const event = buildAuditEvent({ subtype, appointmentId });
+  const event = buildAuditEvent({ subtype, appointmentId, ...meta });
   await fhirCreate<AuditEvent>('AuditEvent', event, projectId);
 }
