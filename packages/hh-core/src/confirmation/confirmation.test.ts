@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { interpretClassification } from './agentDecision';
+import { applyAgentMode, parseAgentMode } from './agentMode';
 import { mentionsClinicalTopic } from './clinicalGuard';
 import { decide } from './decide';
 import { EVAL_MESSAGES } from './evals/messages';
@@ -142,6 +143,24 @@ describe('routeWithoutModel', () => {
       reasonCode: 'suspicious-input',
     });
     expect(routeWithoutModel('Pode deixar que eu vou')).toBeNull();
+  });
+});
+
+describe('agent mode', () => {
+  it('treats anything but an exact mode as off', () => {
+    expect(parseAgentMode('shadow')).toBe('shadow');
+    expect(parseAgentMode('on')).toBe('on');
+    for (const value of [undefined, '', 'true', 'ON', 'shadow ']) expect(parseAgentMode(value)).toBe('off');
+  });
+
+  it('applies the model in on mode, and only records it in shadow mode', () => {
+    const decision = { intent: 'confirm', reasonCode: 'confirms-attendance' } as const;
+    expect(applyAgentMode('on', decision)).toEqual({ intent: 'confirm', reasonCode: 'confirms-attendance' });
+    expect(applyAgentMode('shadow', decision)).toEqual({
+      intent: 'handoff',
+      reasonCode: 'shadow-mode',
+      suggestion: decision,
+    });
   });
 });
 

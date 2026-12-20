@@ -13,6 +13,7 @@ export type AuditSubtype =
   | 'reschedule-requested'
   | 'review-flagged'
   | 'handed-off'
+  | 'staff-resolved'
   | 'intent-unknown'
   | 'not-pending';
 

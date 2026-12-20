@@ -1,7 +1,8 @@
 #!/bin/bash
 # WSL2 dev server restart — starts the background services, clears Turbopack cache, starts Next.
 #   ./dev.sh             Postgres + Redis (for the local Medplum server), then Next
-#   HH_AGENT=1 ./dev.sh  + Ollama with the confirmation agent's model, agent enabled
+#   HH_AGENT=1 ./dev.sh  + Ollama with the confirmation agent's model, agent on
+#                        (CONFIRMATION_AGENT_MODE=shadow HH_AGENT=1 ./dev.sh for shadow mode)
 set -e
 cd "$(dirname "$0")"
 
@@ -17,7 +18,7 @@ if docker compose version >/dev/null 2>&1; then
     model="${CONFIRMATION_AGENT_MODEL:-qwen3:4b}"
     # Instant when the model is already downloaded; ~2.5 GB the first time.
     docker compose -f docker-compose.dev.yml exec ollama ollama pull "$model"
-    export CONFIRMATION_AGENT_ENABLED=true
+    export CONFIRMATION_AGENT_MODE="${CONFIRMATION_AGENT_MODE:-on}"
   fi
 else
   echo "docker compose not available — skipping background services (start Docker Desktop?)" >&2

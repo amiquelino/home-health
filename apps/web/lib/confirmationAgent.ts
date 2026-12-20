@@ -1,4 +1,10 @@
-import { CLASSIFICATION_SCHEMA, interpretClassification, type AgentDecision } from '@hh/core';
+import {
+  CLASSIFICATION_SCHEMA,
+  interpretClassification,
+  parseAgentMode,
+  type AgentDecision,
+  type AgentMode,
+} from '@hh/core';
 
 const DEFAULT_MODEL = 'qwen3:4b';
 const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
@@ -41,8 +47,8 @@ Exemplos:
 - "Hmm, vou pensar" → handoff
 - "Vou sim, mas tenho uma dúvida sobre o pagamento" → handoff`;
 
-export function isConfirmationAgentEnabled(): boolean {
-  return process.env.CONFIRMATION_AGENT_ENABLED === 'true';
+export function confirmationAgentMode(): AgentMode {
+  return parseAgentMode(process.env.CONFIRMATION_AGENT_MODE);
 }
 
 function formatStart(start: string): string {

@@ -17,6 +17,7 @@ export type ModelReasonCode = (typeof MODEL_REASON_CODES)[number];
 export type SystemReasonCode =
   | 'clinical'
   | 'suspicious-input'
+  | 'shadow-mode'
   | 'model-unavailable'
   | 'invalid-output'
   | 'low-confidence';

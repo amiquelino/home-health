@@ -7,3 +7,4 @@ export * from './clinicalGuard';
 export * from './injectionGuard';
 export * from './preModel';
 export * from './agentDecision';
+export * from './agentMode';

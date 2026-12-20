@@ -110,7 +110,17 @@ Guardrails:
   could otherwise turn one e-mail into two different actions), records `reply-received`, answers
   200, and processes in `after()` because CPU inference can outlast a provider's redelivery timeout.
 - `AuditEvent` records `decidedBy` (`rule`/`llm`) and a short reason code — never message text.
-Off by default: `CONFIRMATION_AGENT_ENABLED`.
+`CONFIRMATION_AGENT_MODE`: `off` (default — no model call), `shadow`, or `on`.
+- **Shadow** (the step before `on`): the model classifies every reply that reaches it, but the
+  reply is always handed off — the patient gets the handoff acknowledgement and staff a Task. The
+  model's answer goes on that reply's `handed-off` `AuditEvent` (`suggested-action` /
+  `suggested-reason`, codes only), on the AuditEvent rather than the Task because Tasks dedupe per
+  appointment and would drop a second reply's suggestion. Resolving a handoff asks staff what the
+  patient wanted (`staff-resolved` AuditEvent, `decidedBy: human`, `staff-outcome`); the
+  suggestion is never shown to them, so it can't anchor the label it's measured against.
+  Agreement between the two is the real-traffic counterpart to the synthetic eval. An agreement
+  report is follow-up work. Shadow still runs real patient text through the model, so the open
+  LGPD item covers it, not only `on`.
 Implementation: `packages/hh-core/src/confirmation/{clinicalGuard,injectionGuard,preModel,agentDecision}.ts`,
 `apps/web/lib/confirmationAgent.ts`, `apps/web/lib/confirmation.ts#applyReplyText`.
 Evaluation: `packages/hh-core/src/confirmation/evals/messages.ts` (synthetic only) run by

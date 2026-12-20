@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { formatDateTime } from '@hh/core';
+import { formatDateTime, type StaffOutcome } from '@hh/core';
 import type { PendingTask } from '@/app/api/tasks/route';
 
 function timeAgo(iso?: string): string {
@@ -13,6 +13,15 @@ function timeAgo(iso?: string): string {
   if (hours < 24) return `há ${hours} h`;
   return `há ${Math.round(hours / 24)} d`;
 }
+
+// Asked on every handoff. The model's shadow suggestion is deliberately never shown here: seeing it
+// would anchor the answer that it's being measured against.
+const OUTCOME_OPTIONS: { value: StaffOutcome; label: string }[] = [
+  { value: 'confirm', label: 'Confirmou presença' },
+  { value: 'reschedule', label: 'Quer remarcar' },
+  { value: 'review', label: 'Não vai / desmarcar' },
+  { value: 'other', label: 'Outro assunto' },
+];
 
 const REASON_STYLE: Record<PendingTask['reason'], string> = {
   handoff: 'bg-amber-100 text-amber-800',
@@ -25,6 +34,7 @@ export function TasksPageClient() {
   const [loading, setLoading] = useState(true);
   const [resolving, setResolving] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [outcomes, setOutcomes] = useState<Record<string, StaffOutcome>>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -48,7 +58,7 @@ export function TasksPageClient() {
       const res = await fetch(`/api/tasks/${task.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ versionId: task.versionId }),
+        body: JSON.stringify({ versionId: task.versionId, outcome: outcomes[task.id] }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -78,7 +88,7 @@ export function TasksPageClient() {
           {tasks.map((task) => (
             <li
               key={task.id}
-              className="bg-white rounded-xl border border-slate-200 p-4 flex items-center justify-between gap-4"
+              className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-4"
             >
               <div className="min-w-0">
                 <div className="flex items-center gap-2 mb-1">
@@ -92,7 +102,7 @@ export function TasksPageClient() {
                   <p className="text-xs text-slate-500">Consulta: {formatDateTime(task.start)}</p>
                 )}
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
                 {task.patientId && (
                   <Link
                     href={`/patients/${task.patientId}`}
@@ -101,9 +111,26 @@ export function TasksPageClient() {
                     Ver paciente
                   </Link>
                 )}
+                {task.reason === 'handoff' && (
+                  <select
+                    aria-label="O que o paciente queria?"
+                    value={outcomes[task.id] ?? ''}
+                    onChange={(e) => setOutcomes((prev) => ({ ...prev, [task.id]: e.target.value as StaffOutcome }))}
+                    className="text-sm border border-slate-300 rounded-lg px-2 py-2 bg-white text-slate-700"
+                  >
+                    <option value="" disabled>
+                      O que o paciente queria?
+                    </option>
+                    {OUTCOME_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <button
                   onClick={() => resolve(task)}
-                  disabled={resolving === task.id}
+                  disabled={resolving === task.id || (task.reason === 'handoff' && !outcomes[task.id])}
                   className="bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors"
                 >
                   {resolving === task.id ? 'Salvando…' : 'Resolvido'}

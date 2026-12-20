@@ -13,6 +13,10 @@ export interface BuildAuditEventParams {
   reasonCode?: string;
   /** Hash of the inbound message's Message-ID, for redelivery dedupe — never the raw header. */
   messageIdHash?: string;
+  /** Shadow mode: what the model would have done (intent + reason codes), recorded, not applied. */
+  suggestion?: { intent: string; reasonCode: string };
+  /** What staff recorded the patient wanted, when resolving a handoff. */
+  staffOutcome?: string;
   /** ISO datetime; defaults to now. Injectable so tests don't depend on the clock. */
   recorded?: string;
 }
@@ -33,12 +37,19 @@ export function buildAuditEvent(params: BuildAuditEventParams): AuditEvent {
     decidedBy = 'rule',
     reasonCode,
     messageIdHash,
+    suggestion,
+    staffOutcome,
     recorded = new Date().toISOString(),
   } = params;
 
   const extension: AuditEvent['extension'] = [{ url: HH_EXT.DECIDED_BY, valueString: decidedBy }];
   if (reasonCode) extension.push({ url: HH_EXT.DECIDED_REASON, valueString: reasonCode });
   if (messageIdHash) extension.push({ url: HH_EXT.MESSAGE_ID_HASH, valueString: messageIdHash });
+  if (suggestion) {
+    extension.push({ url: HH_EXT.SUGGESTED_ACTION, valueString: suggestion.intent });
+    extension.push({ url: HH_EXT.SUGGESTED_REASON, valueString: suggestion.reasonCode });
+  }
+  if (staffOutcome) extension.push({ url: HH_EXT.STAFF_OUTCOME, valueString: staffOutcome });
 
   return {
     resourceType: 'AuditEvent',

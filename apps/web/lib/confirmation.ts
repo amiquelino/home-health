@@ -2,10 +2,12 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import type { Appointment, AuditEvent, Task } from '@medplum/fhirtypes';
 import {
+  applyAgentMode,
   decide,
   mintConfirmationToken,
   routeWithoutModel,
   verifyConfirmationToken,
+  type AgentDecision,
   type AgentReasonCode,
   type ConfirmationAction,
   type ConfirmationDecision,
@@ -13,6 +15,7 @@ import {
   type ConfirmationTaskReason,
   type ConfirmationTokenPayload,
   type AppointmentSnapshot,
+  type StaffOutcome,
 } from '@hh/core';
 import {
   AUDIT_SUBTYPE_SYSTEM,
@@ -23,7 +26,7 @@ import {
   findPatientParticipant,
   type AuditSubtype,
 } from '@hh/fhir';
-import { classifyReply, isConfirmationAgentEnabled } from './confirmationAgent';
+import { classifyReply, confirmationAgentMode } from './confirmationAgent';
 import { fhirCreate, fhirCreateIfNoneExist, fhirGet, fhirSearch, fhirUpdate, VersionConflictError } from './medplum-client';
 
 // 14 days is generous relative to typical lead time, but bounded — an abandoned link eventually
@@ -131,6 +134,8 @@ export type ApplyResult = { ok: true; decision: ConfirmationDecision } | { ok: f
 export interface DecisionMeta {
   decidedBy: 'rule' | 'llm' | 'human';
   reasonCode?: AgentReasonCode;
+  /** Shadow mode: the model's answer, recorded on the audit but not applied. */
+  suggestion?: AgentDecision;
 }
 
 /** Applies an explicit intent (a button click on the public page). */
@@ -164,7 +169,8 @@ export async function applyReplyText(token: string, rawText: string): Promise<Ap
 
 /**
  * Channel-agnostic: rule and guards first (clinical or instruction-like text never reaches the
- * model), then the model only if enabled.
+ * model), then the model unless `CONFIRMATION_AGENT_MODE` is off — applied when on, only
+ * recorded when shadow.
  */
 export async function resolveIntent(
   text: string,
@@ -172,10 +178,12 @@ export async function resolveIntent(
 ): Promise<DecisionMeta & { intent: ConfirmationIntent }> {
   const route = routeWithoutModel(text);
   if (route) return { ...route, decidedBy: 'rule' };
-  if (!isConfirmationAgentEnabled()) return { intent: 'unknown', decidedBy: 'rule' };
+  const mode = confirmationAgentMode();
+  if (mode === 'off') return { intent: 'unknown', decidedBy: 'rule' };
 
-  const { intent, reasonCode } = await classifyReply(text, ctx);
-  return { intent, decidedBy: 'llm', reasonCode };
+  const { intent, reasonCode, suggestion } = applyAgentMode(mode, await classifyReply(text, ctx));
+  // In shadow mode a human decides; the handoff itself is a rule, the model only suggested.
+  return { intent, reasonCode, suggestion, decidedBy: suggestion ? 'rule' : 'llm' };
 }
 
 async function applyDecision(
@@ -242,6 +250,11 @@ export function hashMessageId(messageId: string): string {
 /** Written before the reply is processed, so a crash mid-processing leaves a visible trace. */
 export async function recordReplyReceived(appointmentId: string, projectId: string, messageIdHash?: string): Promise<void> {
   await recordAudit('reply-received', appointmentId, projectId, { decidedBy: 'rule', messageIdHash });
+}
+
+/** What staff recorded the patient wanted when resolving a handoff — the label for shadow suggestions. */
+export async function recordStaffOutcome(appointmentId: string, projectId: string, outcome: StaffOutcome): Promise<void> {
+  await recordAudit('staff-resolved', appointmentId, projectId, { decidedBy: 'human', staffOutcome: outcome });
 }
 
 /** Records that a reminder was sent — called by the send-reminder route, not by this module's own flow. */
@@ -333,12 +346,15 @@ const AUDIT_SUBTYPE_BY_ACTION: Partial<Record<ConfirmationAction, AuditSubtype>>
 };
 
 async function recordAudit(
-  action: ConfirmationAction | 'reminder-sent' | 'reply-received',
+  action: ConfirmationAction | 'reminder-sent' | 'reply-received' | 'staff-resolved',
   appointmentId: string,
   projectId: string,
-  meta: Partial<DecisionMeta> & { messageIdHash?: string } = {}
+  meta: Partial<DecisionMeta> & { messageIdHash?: string; staffOutcome?: StaffOutcome } = {}
 ): Promise<void> {
-  const subtype = action === 'reminder-sent' || action === 'reply-received' ? action : AUDIT_SUBTYPE_BY_ACTION[action];
+  const subtype =
+    action === 'reminder-sent' || action === 'reply-received' || action === 'staff-resolved'
+      ? action
+      : AUDIT_SUBTYPE_BY_ACTION[action];
   if (!subtype) return;
   const event = buildAuditEvent({ subtype, appointmentId, ...meta });
   await fhirCreate<AuditEvent>('AuditEvent', event, projectId);
