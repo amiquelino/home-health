@@ -1,6 +1,6 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
-import type { Appointment, AuditEvent, Task } from '@medplum/fhirtypes';
+import type { Appointment, AuditEvent, Communication, Task } from '@medplum/fhirtypes';
 import {
   applyAgentMode,
   decide,
@@ -23,6 +23,7 @@ import {
   CONFIRMATION_TASK_SYSTEM,
   HH_EXT,
   buildAuditEvent,
+  buildReplyCommunication,
   findPatientParticipant,
   type AuditSubtype,
 } from '@hh/fhir';
@@ -163,7 +164,7 @@ export async function applyReplyText(token: string, rawText: string): Promise<Ap
   }
 
   const { intent, ...meta } = await resolveIntent(rawText, { appointmentStart: snapshot.start });
-  const decision = await applyDecision(payload, appointment, intent, meta);
+  const decision = await applyDecision(payload, appointment, intent, meta, rawText);
   return { ok: true, decision };
 }
 
@@ -190,14 +191,20 @@ async function applyDecision(
   payload: ConfirmationTokenPayload,
   appointment: Appointment,
   intent: ConfirmationIntent,
-  meta: DecisionMeta
+  meta: DecisionMeta,
+  /** The patient's reply, when there is one — kept only if it leaves a Task for staff. */
+  replyText?: string
 ): Promise<ConfirmationDecision> {
   let decision = decide(intent, toSnapshot(payload, appointment));
 
   if (decision.mutation?.type === 'confirmParticipant') {
     decision = await confirmParticipantWithRetry(payload, appointment, intent, decision);
   } else if (decision.mutation?.type === 'createTask') {
-    await createConfirmationTask(payload, decision.mutation.reason);
+    const task = await createConfirmationTask(payload, decision.mutation.reason);
+    if (replyText && task.id) {
+      await storeReply(payload, appointment, task.id, replyText);
+      await reopenIfResolved(task, payload.projectId);
+    }
   }
 
   await recordAudit(decision.action, payload.appointmentId, payload.projectId, meta);
@@ -314,7 +321,48 @@ async function confirmParticipantWithRetry(
   return decide(intent, toSnapshot(payload, current));
 }
 
-async function createConfirmationTask(payload: ConfirmationTokenPayload, reason: ConfirmationTaskReason): Promise<void> {
+/**
+ * Every reply on a Task is kept, linked by `basedOn` (a second reply reuses the deduped Task, so
+ * staff see both).
+ */
+async function storeReply(
+  payload: ConfirmationTokenPayload,
+  appointment: Appointment,
+  taskId: string,
+  text: string
+): Promise<void> {
+  const patientReference = findPatientParticipant(appointment)?.actor?.reference;
+  if (!patientReference || !text.trim()) return;
+  const communication = buildReplyCommunication({
+    patientReference,
+    taskId,
+    appointmentId: payload.appointmentId,
+    text: text.trim(),
+  });
+  await fhirCreate<Communication>('Communication', communication, payload.projectId);
+}
+
+/**
+ * The Task is deduped per appointment + reason + time, so a new reply after staff resolved it
+ * lands on the completed Task. Reopen it, or that reply would never show up in Pendências.
+ */
+async function reopenIfResolved(task: Task, projectId: string): Promise<void> {
+  if (task.status !== 'completed' || !task.id) return;
+  try {
+    await fhirUpdate<Task>(
+      'Task',
+      task.id,
+      { ...task, status: 'requested', lastModified: new Date().toISOString() },
+      projectId,
+      task.meta?.versionId ? `W/"${task.meta.versionId}"` : undefined
+    );
+  } catch (err) {
+    // Someone changed it meanwhile — whatever they did stands.
+    if (!(err instanceof VersionConflictError)) throw err;
+  }
+}
+
+async function createConfirmationTask(payload: ConfirmationTokenPayload, reason: ConfirmationTaskReason): Promise<Task> {
   // Bound to `start` too, so a reschedule (new token, new `start`) doesn't dedupe against a
   // stale request tied to the old time.
   const identifierValue = createHash('sha256').update(`${payload.appointmentId}:${reason}:${payload.start}`).digest('hex');
@@ -332,7 +380,7 @@ async function createConfirmationTask(payload: ConfirmationTokenPayload, reason:
     authoredOn: new Date().toISOString(),
   };
 
-  await fhirCreateIfNoneExist<Task>('Task', task, TASK_IDENTIFIER_SYSTEM, identifierValue, payload.projectId);
+  return fhirCreateIfNoneExist<Task>('Task', task, TASK_IDENTIFIER_SYSTEM, identifierValue, payload.projectId);
 }
 
 const AUDIT_SUBTYPE_BY_ACTION: Partial<Record<ConfirmationAction, AuditSubtype>> = {

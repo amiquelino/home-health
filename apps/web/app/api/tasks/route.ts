@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import type { Appointment, Task } from '@medplum/fhirtypes';
+import type { Appointment, Communication, Task } from '@medplum/fhirtypes';
 import { CONFIRMATION_TASK_LABELS, CONFIRMATION_TASK_SYSTEM, findPatientParticipant, type ConfirmationTaskCode } from '@hh/fhir';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch } from '@/lib/medplum-client';
@@ -14,17 +14,21 @@ export interface PendingTask {
   patientName: string;
   start?: string;
   authoredOn?: string;
+  /** What the patient wrote, oldest first. */
+  replies: { text: string; received?: string }[];
 }
 
 export const GET = withAuth(async (_req, session) => {
-  // `_include` brings each Task's Appointment in the same round trip instead of one GET per row.
-  const resources = await fhirSearch<Task | Appointment>(
+  // `_include` brings each Task's Appointment, and `_revinclude` the replies stored against it, in
+  // the same round trip instead of extra GETs per row.
+  const resources = await fhirSearch<Task | Appointment | Communication>(
     'Task',
     {
       // Filtered to confirmation Tasks below, by Task.code, rather than with a system-only `code`
       // search whose server-side handling we haven't verified.
       status: 'requested',
       _include: 'Task:focus',
+      _revinclude: 'Communication:based-on',
       _sort: '-authored-on',
       _count: '100',
     },
@@ -34,6 +38,18 @@ export const GET = withAuth(async (_req, session) => {
   const appointments = new Map<string, Appointment>();
   for (const r of resources) {
     if (r.resourceType === 'Appointment' && r.id) appointments.set(r.id, r);
+  }
+
+  const replies = new Map<string, PendingTask['replies']>();
+  for (const r of resources) {
+    if (r.resourceType !== 'Communication') continue;
+    const text = r.payload?.[0]?.contentString;
+    if (!text) continue;
+    for (const ref of r.basedOn ?? []) {
+      const taskId = ref.reference?.startsWith('Task/') ? ref.reference.slice('Task/'.length) : undefined;
+      if (!taskId) continue;
+      replies.set(taskId, [...(replies.get(taskId) ?? []), { text, received: r.received }]);
+    }
   }
 
   const tasks: PendingTask[] = [];
@@ -56,6 +72,7 @@ export const GET = withAuth(async (_req, session) => {
       patientName: patient?.actor?.display ?? '',
       start: appointment?.start,
       authoredOn: r.authoredOn,
+      replies: (replies.get(r.id) ?? []).sort((a, b) => (a.received ?? '').localeCompare(b.received ?? '')),
     });
   }
 

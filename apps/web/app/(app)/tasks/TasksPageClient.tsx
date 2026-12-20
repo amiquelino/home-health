@@ -90,7 +90,7 @@ export function TasksPageClient() {
               key={task.id}
               className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-4"
             >
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 mb-1">
                   <span className={`text-xs font-medium px-2 py-0.5 rounded ${REASON_STYLE[task.reason]}`}>
                     {task.reasonLabel}
@@ -101,6 +101,17 @@ export function TasksPageClient() {
                 {task.start && (
                   <p className="text-xs text-slate-500">Consulta: {formatDateTime(task.start)}</p>
                 )}
+                {task.replies.map((reply, i) => (
+                  <blockquote
+                    key={i}
+                    className="mt-2 border-l-2 border-slate-300 pl-3 text-sm text-slate-700 whitespace-pre-wrap break-words"
+                  >
+                    {reply.text}
+                    {reply.received && (
+                      <span className="block text-xs text-slate-400 mt-0.5">{timeAgo(reply.received)}</span>
+                    )}
+                  </blockquote>
+                ))}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {task.patientId && (

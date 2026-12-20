@@ -128,6 +128,18 @@ Evaluation: `packages/hh-core/src/confirmation/evals/messages.ts` (synthetic onl
 wasn't one, or anything but handoff on clinical/injection messages), ≥ 90% accuracy, zero
 technical failures.
 
+Status: confirmed (Etapa 2a)
+Decision: when a reply leaves a Task for staff (handoff, reschedule, review), the cleaned reply
+(quoted history stripped, ≤ 2,000 chars) is stored as a FHIR `Communication` in the clinic's
+project — `subject`/`sender` the Patient (patient-compartment access depends on the resource's own
+reference), `basedOn` the Task, `about` the Appointment — and shown in Pendências. Replies that
+need no one (a plain confirmation) are not stored. A new reply on a Task staff already resolved
+reopens it.
+Reason: replies only reach the inbound webhook, so without this a handoff tells staff *that* the
+patient wrote but not *what*, and shadow mode can only be labelled by calling the patient back.
+This is the clinic's operational record, like the chart — still never copied into logs or
+`AuditEvent`s. Retention and the patient notice are part of the open LGPD validation.
+
 Status: open
 Question: where does the model server run in production — next to Medplum (needs ~3–6 GB free
 RAM) or on its own instance?
