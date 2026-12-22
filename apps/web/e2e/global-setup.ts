@@ -52,11 +52,13 @@ async function warmupSSRRoutes(sessionCookie: string) {
   }
 }
 
-export default async function globalSetup() {
-  const mockServer = await startMedplumMock();
+// Salt must match the cookie name NextAuth uses to verify the token
+const COOKIE_NAME = 'authjs.session-token';
 
-  // Salt must match the cookie name NextAuth uses to verify the token
-  const COOKIE_NAME = 'authjs.session-token';
+async function writeStorageState(
+  path: string,
+  access: { subscriptionStatus: string; createdAt: string },
+): Promise<string> {
   const token = await encode({
     token: {
       name: 'Test User',
@@ -65,9 +67,8 @@ export default async function globalSetup() {
       practitionerId: 'prac-test',
       projectId: 'proj-test',
       role: 'owner',
-      subscriptionStatus: 'active',
       subscriptionPlan: 'clinic',
-      createdAt: new Date().toISOString(),
+      ...access,
     },
     secret: AUTH_SECRET,
     salt: COOKIE_NAME,
@@ -75,7 +76,7 @@ export default async function globalSetup() {
 
   await mkdir('e2e/.auth', { recursive: true });
   await writeFile(
-    'e2e/.auth/user.json',
+    path,
     JSON.stringify({
       cookies: [
         {
@@ -90,6 +91,21 @@ export default async function globalSetup() {
       ],
     }),
   );
+  return token;
+}
+
+export default async function globalSetup() {
+  const mockServer = await startMedplumMock();
+
+  const token = await writeStorageState('e2e/.auth/user.json', {
+    subscriptionStatus: 'active',
+    createdAt: new Date().toISOString(),
+  });
+  // Trial owner whose trial ended long ago — what (app)/layout.tsx sends to /subscribe.
+  await writeStorageState('e2e/.auth/expired.json', {
+    subscriptionStatus: 'trial',
+    createdAt: new Date('2020-01-01T00:00:00Z').toISOString(),
+  });
 
   await warmupSSRRoutes(token);
 
