@@ -1,0 +1,29 @@
+# Local model server for the confirmation agent (Etapa 2a). Kept in its own file so the agent
+# stays opt-in. Normally started through docker-compose.dev.yml (`HH_AGENT=1 ./dev.sh`); on its own:
+#
+#   docker compose -p docker -f apps/web/docker-compose.agent.yml --profile agent up -d
+#   docker compose -p docker -f apps/web/docker-compose.agent.yml exec ollama ollama pull qwen3:4b
+#
+# `-p docker` matches docker-compose.dev.yml's project, so both share the downloaded models.
+# Then run `npm run eval:agent --workspace=@hh/web`.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    profiles: [agent]
+    restart: unless-stopped
+    ports:
+      - '11434:11434'
+    volumes:
+      - ollama-models:/root/.ollama
+    # Lets `up --wait` hold until the server answers, not just until the container starts —
+    # dev.sh pulls the model right after.
+    healthcheck:
+      test: ['CMD', 'ollama', 'list']
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+volumes:
+  ollama-models:

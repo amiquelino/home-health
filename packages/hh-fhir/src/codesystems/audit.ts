@@ -7,10 +7,13 @@ export const AUDIT_SUBTYPE_SYSTEM = 'https://homehealth.com.br/fhir/CodeSystem/a
 
 export type AuditSubtype =
   | 'reminder-sent'
+  | 'reply-received'
   | 'confirmed'
   | 'already-confirmed'
   | 'reschedule-requested'
   | 'review-flagged'
+  | 'handed-off'
+  | 'staff-resolved'
   | 'intent-unknown'
   | 'not-pending';
 

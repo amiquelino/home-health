@@ -1,4 +1,4 @@
-export type ConfirmationIntent = 'confirm' | 'reschedule' | 'cancel' | 'unknown';
+export type ConfirmationIntent = 'confirm' | 'reschedule' | 'cancel' | 'handoff' | 'unknown';
 
 /** Minimal read of the current Appointment state needed to decide an action. */
 export interface AppointmentSnapshot {
@@ -17,6 +17,7 @@ export type ConfirmationAction =
   | 'already-confirmed'
   | 'reschedule-requested'
   | 'cancel-flagged'
+  | 'handed-off'
   | 'unknown'
   | 'not-pending';
 
@@ -24,12 +25,15 @@ export type ConfirmationTemplateKey =
   | 'confirmed'
   | 'reschedule-ack'
   | 'flagged-ack'
+  | 'handoff-ack'
   | 'unknown-ack'
   | 'already-done';
 
+export type ConfirmationTaskReason = 'reschedule' | 'review' | 'handoff';
+
 export type ConfirmationMutation =
   | { type: 'confirmParticipant' }
-  | { type: 'createTask'; reason: 'reschedule' | 'review' };
+  | { type: 'createTask'; reason: ConfirmationTaskReason };
 
 export interface ConfirmationDecision {
   action: ConfirmationAction;

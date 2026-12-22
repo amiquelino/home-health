@@ -6,7 +6,9 @@ Next.js product frontend for Home Health, a Brazilian healthcare-SaaS fork of Me
 
 Run from this directory, or from the repo root with `--workspace=@hh/web`.
 
+- `./dev.sh` — starts the background services from `docker-compose.dev.yml` (Postgres + Redis for the local Medplum server; `HH_AGENT=1 ./dev.sh` also starts Ollama, pulls the agent model and sets `CONFIRMATION_AGENT_MODE=on` unless already set, e.g. to `shadow`), clears the Turbopack cache, then runs `npm run dev`
 - `npm run dev` — start dev server (localhost:3000, falls back to 3001)
+- `npm run eval:agent` — confirmation-agent eval against the local Ollama (`-- --model qwen3:4b --model qwen3:8b` to compare)
 - `npm run build` — production build
 - `npm run typecheck` — `tsc --noEmit`, must pass before committing
 - `npm run lint` — `eslint . --max-warnings 0`, must pass before committing
