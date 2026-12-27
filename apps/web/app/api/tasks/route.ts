@@ -3,6 +3,7 @@ import type { Appointment, Communication, Task } from '@medplum/fhirtypes';
 import { CONFIRMATION_TASK_LABELS, CONFIRMATION_TASK_SYSTEM, findPatientParticipant, type ConfirmationTaskCode } from '@hh/fhir';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch } from '@/lib/medplum-client';
+import { isAppointmentVisible, visiblePractitionerIds } from '@/lib/team-scope';
 
 export interface PendingTask {
   id: string;
@@ -19,6 +20,7 @@ export interface PendingTask {
 }
 
 export const GET = withAuth(async (_req, session) => {
+  const visible = await visiblePractitionerIds(session);
   // `_include` brings each Task's Appointment, and `_revinclude` the replies stored against it, in
   // the same round trip instead of extra GETs per row.
   const resources = await fhirSearch<Task | Appointment | Communication>(
@@ -60,6 +62,8 @@ export const GET = withAuth(async (_req, session) => {
 
     const appointmentId = r.focus?.reference?.split('/')[1];
     const appointment = appointmentId ? appointments.get(appointmentId) : undefined;
+    // Other practices' Tasks live in the same project; also hides a Task whose Appointment didn't come back.
+    if (!isAppointmentVisible(appointment, visible)) continue;
     const patient = appointment ? findPatientParticipant(appointment) : undefined;
 
     tasks.push({
