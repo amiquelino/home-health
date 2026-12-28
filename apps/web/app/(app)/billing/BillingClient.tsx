@@ -74,7 +74,7 @@ function ChargeRow({ charge, showPractitioner }: { charge: Charge; showPractitio
       <div className="flex-1 min-w-0">
         <p className="text-sm font-medium text-slate-900 truncate">{charge.patientName}</p>
         <p className="text-xs text-slate-500">
-          {formatDate(charge.start.slice(0, 10))}
+          {formatDate(charge.start)}
           {showPractitioner && charge.practitionerName && ` · ${charge.practitionerName}`}
         </p>
       </div>
