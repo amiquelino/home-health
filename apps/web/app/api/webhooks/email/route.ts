@@ -62,7 +62,7 @@ export async function POST(req: NextRequest) {
   }
 
   const token = extractToken(payload.to);
-  const resolved = token ? peekTokenAppointment(token) : undefined;
+  const resolved = token ? await peekTokenAppointment(token) : undefined;
   if (!token || !resolved) {
     return NextResponse.json({ ok: true });
   }

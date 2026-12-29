@@ -3,7 +3,7 @@ import { withAuth } from '@/lib/with-auth';
 import { fhirGet } from '@/lib/medplum-client';
 import { fromFHIRAppointment, getExtension } from '@hh/fhir';
 import { SPECIALTY_LABELS, type Specialty } from '@hh/core';
-import { buildConfirmationLinks, mintReminderToken, recordReminderSent } from '@/lib/confirmation';
+import { buildConfirmationLinks, buildReplyToAddress, mintReminderToken, recordReminderSent } from '@/lib/confirmation';
 import { renderReminderEmail } from '@/lib/emailTemplates';
 import { getEmailProvider } from '@/lib/email';
 import type { Appointment, Patient, Practitioner } from '@medplum/fhirtypes';
@@ -52,7 +52,7 @@ export const POST = withAuth(async (
     html: rendered.html,
     // Inbound replies are matched to this appointment by this address, never by the sender's
     // "From" header. The domain/routing side of this is provider-specific (open decision).
-    replyTo: `confirm+${token}@${process.env.EMAIL_REPLY_DOMAIN ?? 'localhost'}`,
+    replyTo: buildReplyToAddress({ id: appointmentId, projectId, start: appointment.start }),
   });
 
   await recordReminderSent(appointmentId, projectId);

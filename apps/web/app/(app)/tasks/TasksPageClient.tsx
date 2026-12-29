@@ -23,6 +23,14 @@ const OUTCOME_OPTIONS: { value: StaffOutcome; label: string }[] = [
   { value: 'other', label: 'Outro assunto' },
 ];
 
+// Only what changes what staff should do: a still-pending appointment needs no badge.
+const APPOINTMENT_STATUS: Partial<Record<NonNullable<PendingTask['appointmentStatus']>, { label: string; style: string }>> = {
+  confirmed: { label: 'Paciente já confirmou', style: 'bg-green-50 text-green-700' },
+  cancelled: { label: 'Consulta cancelada', style: 'bg-red-50 text-red-700' },
+  completed: { label: 'Consulta realizada', style: 'bg-slate-100 text-slate-600' },
+  'no-show': { label: 'Paciente faltou', style: 'bg-orange-50 text-orange-700' },
+};
+
 const REASON_STYLE: Record<PendingTask['reason'], string> = {
   handoff: 'bg-amber-100 text-amber-800',
   reschedule: 'bg-sky-100 text-sky-800',
@@ -99,7 +107,16 @@ export function TasksPageClient() {
                 </div>
                 <p className="text-sm font-medium text-slate-900 truncate">{task.patientName || 'Paciente'}</p>
                 {task.start && (
-                  <p className="text-xs text-slate-500">Consulta: {formatDateTime(task.start)}</p>
+                  <p className="text-xs text-slate-500">
+                    Consulta: {formatDateTime(task.start)}
+                    {task.appointmentStatus && APPOINTMENT_STATUS[task.appointmentStatus] && (
+                      <span
+                        className={`ml-2 font-medium px-1.5 py-0.5 rounded ${APPOINTMENT_STATUS[task.appointmentStatus]!.style}`}
+                      >
+                        {APPOINTMENT_STATUS[task.appointmentStatus]!.label}
+                      </span>
+                    )}
+                  </p>
                 )}
                 {task.replies.map((reply, i) => (
                   <blockquote

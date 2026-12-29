@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 import type { Appointment, Communication, Task } from '@medplum/fhirtypes';
-import { CONFIRMATION_TASK_LABELS, CONFIRMATION_TASK_SYSTEM, findPatientParticipant, type ConfirmationTaskCode } from '@hh/fhir';
+import type { AppointmentStatus } from '@hh/core';
+import {
+  CONFIRMATION_TASK_LABELS,
+  CONFIRMATION_TASK_SYSTEM,
+  findPatientParticipant,
+  fromFHIRAppointment,
+  type ConfirmationTaskCode,
+} from '@hh/fhir';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch } from '@/lib/medplum-client';
 import { isAppointmentVisible, visiblePractitionerIds } from '@/lib/team-scope';
@@ -14,6 +21,8 @@ export interface PendingTask {
   patientId?: string;
   patientName: string;
   start?: string;
+  /** The appointment's status now: a reply can have confirmed it after the Task was opened. */
+  appointmentStatus?: AppointmentStatus;
   authoredOn?: string;
   /** What the patient wrote, oldest first. */
   replies: { text: string; received?: string }[];
@@ -75,6 +84,7 @@ export const GET = withAuth(async (_req, session) => {
       patientId: patient?.actor?.reference?.split('/')[1],
       patientName: patient?.actor?.display ?? '',
       start: appointment?.start,
+      appointmentStatus: appointment ? fromFHIRAppointment(appointment).status : undefined,
       authoredOn: r.authoredOn,
       replies: (replies.get(r.id) ?? []).sort((a, b) => (a.received ?? '').localeCompare(b.received ?? '')),
     });
