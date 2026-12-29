@@ -1,7 +1,15 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import type { HHAppointment, HHPatient, PaymentStatus } from '@hh/core';
+import type { AppointmentStatus, HHAppointment, HHPatient, PaymentStatus } from '@hh/core';
+
+const STATUS_LABEL: Record<AppointmentStatus, { label: string; style: string }> = {
+  scheduled: { label: 'Aguardando confirmação', style: 'bg-sky-50 text-sky-700' },
+  confirmed: { label: 'Paciente confirmou', style: 'bg-green-50 text-green-700' },
+  completed: { label: 'Realizada', style: 'bg-slate-100 text-slate-600' },
+  cancelled: { label: 'Cancelada', style: 'bg-red-50 text-red-700' },
+  'no-show': { label: 'Paciente faltou', style: 'bg-orange-50 text-orange-700' },
+};
 
 interface TeamMember { id: string; name: string; }
 
@@ -289,7 +297,12 @@ export function AppointmentModal({ initial, appointment, practitioners = [], def
             </div>
           ) : (
             <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
-              <p className="text-xs text-slate-500">Paciente</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-slate-500">Paciente</p>
+                <span className={`text-xs font-medium px-2 py-0.5 rounded ${STATUS_LABEL[appointment.status].style}`}>
+                  {STATUS_LABEL[appointment.status].label}
+                </span>
+              </div>
               <p className="text-sm font-medium text-slate-900">{appointment.patientName}</p>
             </div>
           )}

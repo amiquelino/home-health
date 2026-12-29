@@ -8,13 +8,25 @@ import { AppointmentModal } from './AppointmentModal';
 const HOURS = Array.from({ length: 14 }, (_, i) => i + 7); // 07:00–20:00
 const DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
+const CANCELLED_CARD = 'bg-red-50 border-red-300 text-red-400 line-through';
+
 const STATUS_COLOR: Record<string, string> = {
   scheduled: 'bg-sky-100 border-sky-400 text-sky-900',
   confirmed: 'bg-green-100 border-green-400 text-green-900',
   completed: 'bg-slate-100 border-slate-400 text-slate-600',
-  cancelled: 'bg-red-50 border-red-300 text-red-400 line-through',
+  cancelled: CANCELLED_CARD,
   'no-show': 'bg-orange-50 border-orange-300 text-orange-700',
 };
+
+/** Team views colour cards by professional, so confirmation needs its own mark. */
+function ConfirmedMark({ appointment }: { appointment: HHAppointment }) {
+  if (appointment.status !== 'confirmed') return null;
+  return (
+    <span role="img" aria-label="Confirmada" title="Paciente confirmou" className="ml-1 font-bold text-green-700">
+      ✓
+    </span>
+  );
+}
 
 const PRACT_PALETTES = [
   { bg: 'bg-sky-100', border: 'border-sky-400', text: 'text-sky-900', dot: 'bg-sky-500' },
@@ -111,8 +123,11 @@ export function WeekCalendar({ isOwner = false }: { isOwner?: boolean }) {
     if (!hasTeam || selectedPractitioner !== 'all') {
       return STATUS_COLOR[a.status] ?? STATUS_COLOR.scheduled;
     }
-    const p = getPalette(a.practitionerId);
-    if (a.status === 'cancelled') return 'bg-red-50 border-red-300 text-red-400 line-through';
+    return teamCardClass(a, getPalette(a.practitionerId));
+  }
+
+  function teamCardClass(a: HHAppointment, p: (typeof PRACT_PALETTES)[number]) {
+    if (a.status === 'cancelled') return CANCELLED_CARD;
     return `${p.bg} ${p.border} ${p.text}`;
   }
 
@@ -255,6 +270,7 @@ export function WeekCalendar({ isOwner = false }: { isOwner?: boolean }) {
                           className={`w-full text-left text-xs px-1.5 py-1 rounded border-l-2 mb-0.5 truncate ${apptCardClass(a)}`}>
                           <span className="font-medium">{formatTime(a.start)}</span>
                           {' '}{a.patientName}
+                          <ConfirmedMark appointment={a} />
                           {hasTeam && selectedPractitioner === 'all' && (
                             <span className="block opacity-70 truncate">{a.practitionerName}</span>
                           )}
@@ -314,8 +330,9 @@ export function WeekCalendar({ isOwner = false }: { isOwner?: boolean }) {
                         {appts.map(a => (
                           <button key={a.id}
                             onClick={e => { e.stopPropagation(); setModal({ type: 'edit', appointment: a }); }}
-                            className={`w-full text-left text-xs px-1.5 py-1 rounded border-l-2 mb-0.5 truncate ${p.bg} ${p.border} ${p.text}`}>
+                            className={`w-full text-left text-xs px-1.5 py-1 rounded border-l-2 mb-0.5 truncate ${teamCardClass(a, p)}`}>
                             <span className="font-medium">{formatTime(a.start)}</span> {a.patientName}
+                            <ConfirmedMark appointment={a} />
                           </button>
                         ))}
                         {appts.length === 0 && (
@@ -361,7 +378,10 @@ export function WeekCalendar({ isOwner = false }: { isOwner?: boolean }) {
                             a.status === 'cancelled' ? 'bg-red-400' : p ? p.dot : 'bg-sky-500'
                           }`} />
                           <span className="text-xs text-slate-500 w-10 shrink-0">{formatTime(a.start)}</span>
-                          <span className="text-sm font-medium text-slate-900 truncate">{a.patientName}</span>
+                          <span className={`text-sm font-medium truncate ${a.status === 'cancelled' ? 'text-slate-400 line-through' : 'text-slate-900'}`}>
+                            {a.patientName}
+                            <ConfirmedMark appointment={a} />
+                          </span>
                           {hasTeam && selectedPractitioner === 'all' && (
                             <span className="text-xs text-slate-400 shrink-0 ml-auto">{a.practitionerName.split(' ')[0]}</span>
                           )}
