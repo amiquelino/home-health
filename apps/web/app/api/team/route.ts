@@ -1,28 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch } from '@/lib/medplum-client';
+import { teamOf } from '@/lib/team-scope';
 import { createUser } from '@/lib/users';
-import { HH_EXT } from '@hh/fhir';
 import { PLAN_LIMITS } from '@hh/core';
 import type { SubscriptionPlan } from '@hh/core';
 import type { Practitioner } from '@medplum/fhirtypes';
 
 const ROLE_EXT = 'https://homehealth.com.br/fhir/StructureDefinition/role';
 
-function isTeamMember(p: Practitioner, ownerId: string): boolean {
-  return (
-    p.active !== false &&
-    p.extension?.some(e => e.url === HH_EXT.OWNER_ID && e.valueString === ownerId) === true
-  );
-}
-
 export const GET = withAuth(async (_req, session) => {
-  const ownerId = session.user.practitionerId;
-  const all = await fhirSearch<Practitioner>('Practitioner', { _count: '100' }, session.user.projectId);
-
-  // Include the owner + their non-owner team members
-  const members = all
-    .filter(p => p.id === ownerId || isTeamMember(p, ownerId))
+  // The owner + their team members (for a non-owner, just themselves)
+  const members = (await teamOf(session))
     .map(p => ({
       id: p.id!,
       name: p.name?.[0]?.text ?? '',
@@ -49,9 +38,7 @@ export const POST = withAuth(async (req: NextRequest, session) => {
   // Check plan limit (owner + team members)
   const plan = (session.user.subscriptionPlan ?? 'starter') as SubscriptionPlan;
   const limit = PLAN_LIMITS[plan]?.maxPractitioners ?? 1;
-  const ownerId = session.user.practitionerId;
-  const existing = await fhirSearch<Practitioner>('Practitioner', { _count: '100' }, session.user.projectId);
-  const currentCount = existing.filter(p => p.id === ownerId || isTeamMember(p, ownerId)).length;
+  const currentCount = (await teamOf(session)).length;
 
   if (currentCount >= limit) {
     return NextResponse.json({

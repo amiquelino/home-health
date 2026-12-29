@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet } from '@/lib/medplum-client';
+import { canAccessPatient } from '@/lib/team-scope';
 import { fromFHIRPatient, getExtension } from '@hh/fhir';
 import { getProvider, hasFeature, getAccessStatus } from '@hh/billing';
 import type { ProviderType } from '@hh/billing';
@@ -36,7 +37,8 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     return NextResponse.json({ error: 'patientId, amount e dueDate são obrigatórios' }, { status: 400 });
   }
 
-  const fhirPatient = await fhirGet<Patient>('Patient', patientId, session.user.projectId);
+  const fhirPatient = await fhirGet<Patient>('Patient', patientId, session.user.projectId).catch(() => undefined);
+  if (!fhirPatient || !(await canAccessPatient(session, fhirPatient))) return NextResponse.json({ error: 'Paciente não encontrado' }, { status: 404 });
   const patient = fromFHIRPatient(fhirPatient);
 
   if (!patient.cpf) {

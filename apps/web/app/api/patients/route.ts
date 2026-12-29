@@ -1,21 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch, fhirCreate } from '@/lib/medplum-client';
+import { requestedPractitionerIds } from '@/lib/team-scope';
 import { toFHIRPatient, fromFHIRPatient } from '@hh/fhir';
-import { HH_EXT } from '@hh/fhir';
 import { isValidCPF } from '@hh/core';
-import type { Patient, Practitioner } from '@medplum/fhirtypes';
-
-async function getTeamIds(ownerPractitionerId: string, projectId: string): Promise<string[]> {
-  const all = await fhirSearch<Practitioner>('Practitioner', { _count: '100' }, projectId);
-  const memberIds = all
-    .filter(p =>
-      p.active !== false &&
-      p.extension?.some(e => e.url === HH_EXT.OWNER_ID && e.valueString === ownerPractitionerId)
-    )
-    .map(p => p.id!);
-  return [ownerPractitionerId, ...memberIds];
-}
+import type { Patient } from '@medplum/fhirtypes';
 
 export const GET = withAuth(async (req: NextRequest, session) => {
   const q = req.nextUrl.searchParams.get('q') ?? '';
@@ -24,7 +13,7 @@ export const GET = withAuth(async (req: NextRequest, session) => {
 
   // Owner with ?practitioners=all: search across all team members' patients
   if (practitionersParam === 'all' && session.user.role === 'owner') {
-    const teamIds = await getTeamIds(session.user.practitionerId, session.user.projectId);
+    const teamIds = await requestedPractitionerIds(session, 'all');
     const results = await Promise.all(
       teamIds.map(pid => {
         const params: Record<string, string> = {
@@ -46,10 +35,11 @@ export const GET = withAuth(async (req: NextRequest, session) => {
   }
 
   // Default: filter by the specific practitioner (own or explicit override for owner)
-  const practitionerId =
-    practitionerIdParam && session.user.role === 'owner'
-      ? practitionerIdParam
-      : session.user.practitionerId;
+  // An owner may look at one team member's patients; an id outside the team gets an empty list.
+  const [practitionerId] = practitionerIdParam
+    ? await requestedPractitionerIds(session, practitionerIdParam)
+    : [session.user.practitionerId];
+  if (!practitionerId) return NextResponse.json([]);
 
   const params: Record<string, string> = {
     _sort: '-_lastUpdated',

@@ -1,23 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
+import type { Session } from 'next-auth';
 import { fhirSearch } from '@/lib/medplum-client';
-import { fromFHIRAppointment, HH_EXT } from '@hh/fhir';
+import { teamOf } from '@/lib/team-scope';
+import { fromFHIRAppointment } from '@hh/fhir';
 import { hasFeature, getAccessStatus } from '@hh/billing';
 import type { Appointment, Practitioner } from '@medplum/fhirtypes';
 import type { HHAppointment } from '@hh/core';
 
-async function getTeamIds(ownerPractitionerId: string, projectId: string): Promise<{ id: string; name: string }[]> {
-  const all = await fhirSearch<Practitioner>('Practitioner', { _count: '100' }, projectId);
-  const owner = all.find(p => p.id === ownerPractitionerId);
-  const members = all.filter(p =>
-    p.active !== false &&
-    p.extension?.some(e => e.url === HH_EXT.OWNER_ID && e.valueString === ownerPractitionerId)
-  );
+async function getTeamIds(session: Session): Promise<{ id: string; name: string }[]> {
+  const team = await teamOf(session);
   const toMember = (p: Practitioner) => ({ id: p.id!, name: p.name?.[0]?.text ?? p.id! });
-  return [
-    ...(owner ? [toMember(owner)] : [{ id: ownerPractitionerId, name: '' }]),
-    ...members.map(toMember),
-  ];
+  return team.length ? team.map(toMember) : [{ id: session.user.practitionerId, name: '' }];
 }
 
 function buildStats(appts: HHAppointment[], practitionerId?: string) {
@@ -51,9 +45,12 @@ export const GET = withAuth(async (req: NextRequest, session) => {
   let practitionerIds: { id: string; name: string }[];
   if (practitionersParam && session.user.role === 'owner') {
     if (practitionersParam === 'all') {
-      practitionerIds = await getTeamIds(session.user.practitionerId, session.user.projectId);
+      practitionerIds = await getTeamIds(session);
     } else {
-      practitionerIds = practitionersParam.split(',').map(id => ({ id, name: '' }));
+      // Only ids in the owner's team: another practice's financials are not reachable by id.
+      const team = await getTeamIds(session);
+      const wanted = new Set(practitionersParam.split(','));
+      practitionerIds = team.filter(m => wanted.has(m.id));
     }
   } else {
     practitionerIds = [{ id: session.user.practitionerId, name: session.user.name ?? '' }];
