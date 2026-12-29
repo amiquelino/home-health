@@ -2,15 +2,16 @@ import { NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch } from '@/lib/medplum-client';
 import { fromFHIRAppointment } from '@hh/fhir';
+import { saoPauloDayBounds } from '@hh/core';
 import type { Appointment, Patient } from '@medplum/fhirtypes';
 
 export const GET = withAuth(async (_req, session) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = saoPauloDayBounds();
   const practitionerRef = `Practitioner/${session.user.practitionerId}`;
 
   const [todayAppts, allPatients, allAppts] = await Promise.all([
     fhirSearch<Appointment>('Appointment', {
-      date: [`ge${today}`, `le${today}`],
+      date: [`ge${today.start}`, `lt${today.end}`],
       actor: practitionerRef,
       _sort: 'date',
       _count: '50',
