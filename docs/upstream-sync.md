@@ -25,14 +25,24 @@ checklist of things that have actually gone wrong in past syncs.
 5. In the sync PR description, list every dependency fix you had to make, and why, so the
    next person doesn't have to work out the same root cause again.
 
+## Peer dependency conflicts (`ERESOLVE`)
+
+Installs resolve peer dependencies normally: there is no `legacy-peer-deps` flag. It was added
+in #32 to get past `next-auth`'s beta peer range not accepting `next` 16, and removed in #37
+once `next-auth` 5.0.0-beta.32 accepted it. With the flag, npm skipped peer resolution, so a
+mismatch only showed up later at `next build` as a generic `Cannot find module '<pkg>'`.
+
+If a sync brings an `ERESOLVE`, read which package's peer range doesn't match, and fix it in
+this order:
+
+1. Bump the package asking for the peer, if a version that accepts it exists.
+2. Pin the conflicting package with an entry in the root `package.json` `overrides`.
+3. Only if neither works, install with `--legacy-peer-deps` for that one sync and open an issue.
+   Don't bring the flag back in `.npmrc`: it hides every other conflict too.
+
 ## Known failure: `Cannot find module '<pkg>'` at `next build`
 
-The root `.npmrc` sets `legacy-peer-deps=true`, so every `npm install` (locally and in CI)
-skips peer-dependency resolution. When an upstream version bump changes what a dependency
-expects transitively, npm doesn't report the mismatch at install time. Instead, `next build`
-fails later with a generic "module not found".
-
-When this happens, find out which case `<pkg>` falls into:
+Find out which case `<pkg>` falls into:
 
 | Case | Fix | Seen in |
 |---|---|---|
@@ -40,9 +50,3 @@ When this happens, find out which case `<pkg>` falls into:
 | It should be hoisted/deduped to a single version, but the install tree ends up with a missing or duplicate copy | Pin it as an entry in the root `package.json` `overrides` | #32: `react`, `react-dom` |
 
 `npm ls <pkg>` shows where the package is (or isn't) resolved, and which package asked for it.
-
-## Open question
-
-Should installs drop `legacy-peer-deps`, so that a real peer conflict shows up as a readable
-`ERESOLVE` error at install time? Doing so may expose other peer mismatches that the flag
-hides today. Tracked in [#37](https://github.com/amiquelino/home-health/issues/37).
