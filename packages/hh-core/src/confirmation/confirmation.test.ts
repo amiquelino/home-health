@@ -8,6 +8,7 @@ import { looksLikeInstruction } from './injectionGuard';
 import { parseInboundIntent } from './parseIntent';
 import { routeWithoutModel } from './preModel';
 import { isAutoReply, stripQuotedReply } from './replyText';
+import { decodeReplyToken, mintReplyToken, verifyReplyToken } from './replyToken';
 import { mintConfirmationToken, verifyConfirmationToken } from './token';
 import type { AppointmentSnapshot } from './types';
 
@@ -270,5 +271,42 @@ describe('confirmation token', () => {
 
   it('rejects a malformed token', () => {
     expect(verifyConfirmationToken('not-a-token', secret)).toEqual({ valid: false, reason: 'malformed' });
+  });
+});
+
+describe('reply token', () => {
+  const secret = 'test-secret';
+  const input = {
+    appointmentId: '3cd1531b-d370-46b8-957b-f5fbf0efd26d',
+    projectId: 'df745000-0000-4000-8000-000000000001',
+    start: '2026-12-30T19:00:00.000Z',
+    exp: 1_800_000_000,
+  };
+  const appointment = { projectId: input.projectId, start: input.start };
+  const token = mintReplyToken(input, secret);
+
+  it('fits an SMTP local part with confirm+ and is lowercase', () => {
+    expect(`confirm+${token}`.length).toBeLessThanOrEqual(64);
+    expect(token).toMatch(/^[a-z2-7]+$/);
+  });
+
+  it('round-trips, even after a relay uppercases it', () => {
+    expect(decodeReplyToken(token.toUpperCase())).toEqual({ appointmentId: input.appointmentId, exp: input.exp });
+    expect(verifyReplyToken(token.toUpperCase(), appointment, secret, input.exp - 1)).toEqual({ valid: true });
+  });
+
+  it('rejects a reply to the old time after a reschedule', () => {
+    expect(verifyReplyToken(token, { ...appointment, start: '2026-12-31T19:00:00.000Z' }, secret, input.exp - 1)).toEqual({
+      valid: false,
+      reason: 'bad-signature',
+    });
+  });
+
+  it('rejects a tampered token and an expired one', () => {
+    const flipped = token.slice(0, 5) + (token[5] === 'a' ? 'b' : 'a') + token.slice(6);
+    expect(verifyReplyToken(flipped, appointment, secret, input.exp - 1).valid).toBe(false);
+    expect(verifyReplyToken(token, appointment, 'other-secret', input.exp - 1).valid).toBe(false);
+    expect(verifyReplyToken(token, appointment, secret, input.exp + 1)).toEqual({ valid: false, reason: 'expired' });
+    expect(decodeReplyToken('not-a-token!')).toBeUndefined();
   });
 });

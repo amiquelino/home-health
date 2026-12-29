@@ -4,9 +4,12 @@ import type { Appointment, AuditEvent, Communication, Task } from '@medplum/fhir
 import {
   applyAgentMode,
   decide,
+  decodeReplyToken,
   mintConfirmationToken,
+  mintReplyToken,
   routeWithoutModel,
   verifyConfirmationToken,
+  verifyReplyToken,
   type AgentDecision,
   type AgentReasonCode,
   type ConfirmationAction,
@@ -49,6 +52,20 @@ export function mintReminderToken(appointment: { id: string; projectId: string; 
   );
 }
 
+/**
+ * The reminder's Reply-To. Its own short token: the link token is too long for an e-mail
+ * local part. The project isn't in the token; replies resolve to MEDPLUM_PROJECT_ID, the one
+ * project every practice lives in today (revisit if tenancy moves to a project per practice, #48).
+ */
+export function buildReplyToAddress(appointment: { id: string; projectId: string; start: string }): string {
+  const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS;
+  const token = mintReplyToken(
+    { appointmentId: appointment.id, projectId: appointment.projectId, start: appointment.start, exp },
+    getSecret()
+  );
+  return `confirm+${token}@${process.env.EMAIL_REPLY_DOMAIN ?? 'localhost'}`;
+}
+
 /** Both links land on the same public page; `action` only pre-selects a button — it never
  *  auto-submits on page load (GET must stay side-effect-free, see the public route). */
 export function buildConfirmationLinks(token: string): { confirmUrl: string; rescheduleUrl: string } {
@@ -66,6 +83,8 @@ type VerifiedLoad =
   | { ok: false; reason: LoadFailureReason };
 
 async function loadVerifiedAppointment(token: string): Promise<VerifiedLoad> {
+  // Link tokens are `<body>.<signature>`; reply-address tokens are plain base32.
+  if (!token.includes('.')) return loadReplyTokenAppointment(token);
   const verification = verifyConfirmationToken(token, getSecret());
   if (!verification.valid) {
     return { ok: false, reason: verification.reason === 'expired' ? 'expired' : 'invalid' };
@@ -86,6 +105,30 @@ async function loadVerifiedAppointment(token: string): Promise<VerifiedLoad> {
   }
 
   return { ok: true, payload, appointment };
+}
+
+async function loadReplyTokenAppointment(token: string): Promise<VerifiedLoad> {
+  const decoded = decodeReplyToken(token);
+  const projectId = process.env.MEDPLUM_PROJECT_ID;
+  if (!decoded || !projectId) return { ok: false, reason: 'invalid' };
+
+  let appointment: Appointment;
+  try {
+    appointment = await fhirGet<Appointment>('Appointment', decoded.appointmentId, projectId);
+  } catch {
+    return { ok: false, reason: 'not-found' };
+  }
+  if (!appointment.start) return { ok: false, reason: 'invalid' };
+
+  // The MAC covers `start`, so a reply to a reminder for the old time fails here after a reschedule.
+  const verification = verifyReplyToken(token, { projectId, start: appointment.start }, getSecret());
+  if (!verification.valid) return { ok: false, reason: verification.reason === 'expired' ? 'expired' : 'invalid' };
+
+  return {
+    ok: true,
+    payload: { appointmentId: decoded.appointmentId, projectId, start: appointment.start, exp: decoded.exp },
+    appointment,
+  };
 }
 
 function toSnapshot(payload: ConfirmationTokenPayload, appointment: Appointment): AppointmentSnapshot {
@@ -274,10 +317,12 @@ export async function recordReminderSent(appointmentId: string, projectId: strin
  * which appointment/project a reply belongs to before deciding whether to rate-limit a fallback
  * reply. Returns undefined for any invalid/expired token (the webhook just drops those).
  */
-export function peekTokenAppointment(token: string): { appointmentId: string; projectId: string } | undefined {
-  const verification = verifyConfirmationToken(token, getSecret());
-  if (!verification.valid) return undefined;
-  return { appointmentId: verification.payload.appointmentId, projectId: verification.payload.projectId };
+export async function peekTokenAppointment(
+  token: string
+): Promise<{ appointmentId: string; projectId: string } | undefined> {
+  const loaded = await loadVerifiedAppointment(token);
+  if (!loaded.ok) return undefined;
+  return { appointmentId: loaded.payload.appointmentId, projectId: loaded.payload.projectId };
 }
 
 async function confirmParticipantWithRetry(
