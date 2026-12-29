@@ -1,12 +1,14 @@
 # Every background service local development needs, in one file:
 #   - Postgres + Redis for the local Medplum server (infrastructure/docker/docker-compose.yml)
 #   - Ollama for the confirmation agent — only with `--profile agent`, since it needs ~3 GB of RAM
+#   - Mailpit, a local SMTP server that catches the app's e-mail (docker-compose.mail.yml)
 #
 # Start services by name: the included file also defines a `medplum-server` container that local
 # development doesn't use.
 #
 #   docker compose -f apps/web/docker-compose.dev.yml up -d postgres redis          # Medplum services
 #   docker compose -f apps/web/docker-compose.dev.yml up -d postgres redis ollama   # + Ollama
+#   docker compose -f apps/web/docker-compose.dev.yml up -d mailpit                 # local e-mail
 #
 # Usually started by apps/web/dev.sh. Needs Docker Compose v2.20+ (for `include`).
 
@@ -17,3 +19,4 @@ name: docker
 include:
   - ../../infrastructure/docker/docker-compose.yml
   - ./docker-compose.agent.yml
+  - ./docker-compose.mail.yml

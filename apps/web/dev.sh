@@ -1,13 +1,13 @@
 #!/bin/bash
 # WSL2 dev server restart — starts the background services, clears Turbopack cache, starts Next.
-#   ./dev.sh             Postgres + Redis (for the local Medplum server), then Next
+#   ./dev.sh             Postgres + Redis (for the local Medplum server) + Mailpit, then Next
 #   HH_AGENT=1 ./dev.sh  + Ollama with the confirmation agent's model, agent on
 #                        (CONFIRMATION_AGENT_MODE=shadow HH_AGENT=1 ./dev.sh for shadow mode)
 set -e
 cd "$(dirname "$0")"
 
 # By name: the compose file also defines a medplum-server container dev doesn't use.
-services=(postgres redis)
+services=(postgres redis mailpit)
 if [ "${HH_AGENT:-}" = "1" ]; then
   services+=(ollama)
 fi

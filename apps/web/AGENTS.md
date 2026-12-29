@@ -8,6 +8,10 @@ Run from this directory, or from the repo root with `--workspace=@hh/web`.
 
 - `./dev.sh` — starts the background services from `docker-compose.dev.yml` (Postgres + Redis for the local Medplum server; `HH_AGENT=1 ./dev.sh` also starts Ollama, pulls the agent model and sets `CONFIRMATION_AGENT_MODE=on` unless already set, e.g. to `shadow`), clears the Turbopack cache, then runs `npm run dev`
 - `npm run dev` — start dev server (localhost:3000, falls back to 3001)
+- Local e-mail loop: `./dev.sh` also starts Mailpit (inbox at http://localhost:8025). Set `EMAIL_PROVIDER=smtp`, `SMTP_HOST=localhost`, `SMTP_PORT=1025`, `WEBHOOK_SECRET` and `EMAIL_CONFIRM_SECRET` in `.env.local`, then:
+  - `npm run email:bridge` — keeps running; forwards replies that land in Mailpit to `/api/webhooks/email`, as a provider's inbound route would
+  - `npm run email:reply -- "sim" [--to <patient e-mail>] [--message-id <id>]` — replies as the patient to the latest reminder (`--message-id` repeats one, to test redelivery)
+  - The first model call after Ollama loads can pass the agent's 30 s timeout and hand off; send any reply once to warm it
 - `npm run eval:agent` — confirmation-agent eval against the local Ollama (`-- --model qwen3:4b --model qwen3:8b` to compare)
 - `npm run build` — production build
 - `npm run typecheck` — `tsc --noEmit`, must pass before committing

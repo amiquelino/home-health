@@ -1,0 +1,18 @@
+# Local e-mail for development: Mailpit catches everything the app sends (nothing leaves the
+# machine) and shows it at http://localhost:8025. Normally started through docker-compose.dev.yml
+# by dev.sh; set EMAIL_PROVIDER=smtp in .env.local so the app sends to it.
+#
+# Patient replies are simulated with `npm run email:reply`, and `npm run email:bridge` forwards
+# what Mailpit receives to the app's inbound webhook.
+
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:1025:1025' # SMTP
+      - '127.0.0.1:8025:8025' # web UI and API (no auth, so not on other interfaces)
+    environment:
+      MP_MAX_MESSAGES: 500
+      # Mailpit would otherwise turn the token in confirm+<token>@ into a tag on every reply.
+      MP_TAGS_DISABLE: plus-addresses
