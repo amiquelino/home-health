@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet } from '@/lib/medplum-client';
+import { isAppointmentVisible, visiblePractitionerIds } from '@/lib/team-scope';
 import { fromFHIRAppointment, getExtension } from '@hh/fhir';
 import { SPECIALTY_LABELS, type Specialty } from '@hh/core';
 import { buildConfirmationLinks, buildReplyToAddress, mintReminderToken, recordReminderSent } from '@/lib/confirmation';
@@ -16,7 +17,10 @@ export const POST = withAuth(async (
   const { appointmentId } = await context!.params;
   const projectId = session.user.projectId;
 
-  const fhirAppointment = await fhirGet<Appointment>('Appointment', appointmentId, projectId);
+  const fhirAppointment = await fhirGet<Appointment>('Appointment', appointmentId, projectId).catch(() => undefined);
+  if (!fhirAppointment || !isAppointmentVisible(fhirAppointment, await visiblePractitionerIds(session))) {
+    return NextResponse.json({ error: 'Consulta não encontrada' }, { status: 404 });
+  }
   const appointment = fromFHIRAppointment(fhirAppointment);
 
   if (appointment.status === 'cancelled') {

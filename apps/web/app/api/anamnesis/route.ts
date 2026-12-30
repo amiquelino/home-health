@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
-import { fhirSearch, fhirCreate } from '@/lib/medplum-client';
+import { fhirSearch, fhirCreate, fhirGet } from '@/lib/medplum-client';
+import { canAccessPatient } from '@/lib/team-scope';
 import { toFHIRAnamnesis, fromFHIRAnamnesis } from '@hh/fhir';
-import type { ClinicalImpression } from '@medplum/fhirtypes';
+import type { ClinicalImpression, Patient } from '@medplum/fhirtypes';
 
 export const GET = withAuth(async (req: NextRequest, session) => {
   const patientId = req.nextUrl.searchParams.get('patientId');
@@ -34,6 +35,9 @@ export const POST = withAuth(async (req: NextRequest, session) => {
   if (!chiefComplaint && !presentIllness && !pastHistory && !objective) {
     return NextResponse.json({ error: 'Preencha pelo menos um campo da avaliação' }, { status: 400 });
   }
+
+  const patient = await fhirGet<Patient>('Patient', patientId, session.user.projectId).catch(() => undefined);
+  if (!(await canAccessPatient(session, patient))) return NextResponse.json({ error: 'Paciente não encontrado' }, { status: 404 });
 
   const fhir = toFHIRAnamnesis({
     patientId,

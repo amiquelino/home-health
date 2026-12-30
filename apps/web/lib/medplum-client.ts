@@ -71,6 +71,29 @@ export async function fhirSearch<T>(
   return bundle.entry?.map((e: { resource: T }) => e.resource) ?? [];
 }
 
+/** Like fhirSearch, but follows the Bundle's `next` links until every page is read. */
+export async function fhirSearchAll<T>(
+  resourceType: string,
+  params: Record<string, string | string[]>,
+  projectId?: string,
+): Promise<T[]> {
+  const qs = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    for (const v of Array.isArray(val) ? val : [val]) qs.append(key, v);
+  }
+  const out: T[] = [];
+  let path: string | undefined = `/fhir/R4/${resourceType}?${qs}`;
+  for (let page = 0; path && page < 50; page++) {
+    const res = await medplumFetch(path, {}, projectId);
+    if (!res.ok) throw new Error(`FHIR search error: ${res.status}`);
+    const bundle = await res.json();
+    out.push(...(bundle.entry?.map((e: { resource: T }) => e.resource) ?? []));
+    const next: string | undefined = bundle.link?.find((l: { relation: string }) => l.relation === 'next')?.url;
+    path = next ? new URL(next).pathname + new URL(next).search : undefined;
+  }
+  return out;
+}
+
 export async function fhirCreate<T>(
   resourceType: string,
   resource: T,

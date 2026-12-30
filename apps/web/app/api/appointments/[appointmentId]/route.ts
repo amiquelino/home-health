@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
+import { isAppointmentVisible, visiblePractitionerIds } from '@/lib/team-scope';
 import { fromFHIRAppointment, setExtension } from '@hh/fhir';
 import type { Appointment } from '@medplum/fhirtypes';
 
@@ -13,7 +14,10 @@ export const PATCH = withAuth(async (
   const body = await req.json();
   const projectId = session.user.projectId;
 
-  const existing = await fhirGet<Appointment>('Appointment', appointmentId, projectId);
+  const existing = await fhirGet<Appointment>('Appointment', appointmentId, projectId).catch(() => undefined);
+  if (!existing || !isAppointmentVisible(existing, await visiblePractitionerIds(session))) {
+    return NextResponse.json({ error: 'Consulta não encontrada' }, { status: 404 });
+  }
 
   const updated: Appointment = {
     ...existing,

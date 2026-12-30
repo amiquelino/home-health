@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
-import { HH_EXT, setExtension } from '@hh/fhir';
+import { isTeamMemberOf } from '@/lib/team-scope';
+import { setExtension } from '@hh/fhir';
 import type { Practitioner } from '@medplum/fhirtypes';
 
 export const DELETE = withAuth(async (
@@ -21,9 +22,8 @@ export const DELETE = withAuth(async (
 
   const practitioner = await fhirGet<Practitioner>('Practitioner', practitionerId, session.user.projectId);
 
-  // Verify belongs to same project
-  const projId = practitioner.extension?.find(e => e.url === HH_EXT.PROJECT_ID)?.valueString;
-  if (projId !== session.user.projectId) {
+  // Only the owner's own team: every practice's practitioners share the project.
+  if (!isTeamMemberOf(practitioner, session.user.practitionerId)) {
     return NextResponse.json({ error: 'Profissional não encontrado' }, { status: 404 });
   }
 
