@@ -15,7 +15,8 @@
     "email:bridge": "tsx --env-file-if-exists=.env.local scripts/email-bridge.ts",
     "email:reply": "tsx scripts/email-reply.ts",
     "medplum:make-admin": "tsx --env-file-if-exists=.env.local scripts/medplum-make-admin.ts",
-    "migrate:practices": "tsx --env-file-if-exists=.env.local scripts/migrate-practices.ts"
+    "migrate:practices": "tsx --env-file-if-exists=.env.local scripts/migrate-practices.ts",
+    "check:tenancy": "tsx --env-file-if-exists=.env.local scripts/check-tenancy.ts"
   },
   "dependencies": {
     "@hh/billing": "*",

@@ -2,7 +2,7 @@ import 'server-only';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Extension, Practitioner, ProjectMembership } from '@medplum/fhirtypes';
 import { HH_EXT } from '@hh/fhir';
-import { fhirGet, fhirSearch, medplumFetch } from './medplum-client';
+import { fhirDelete, fhirGet, fhirSearch, medplumFetch } from './medplum-client';
 import { createPractice, EmailTakenError, inviteMember, practiceIdOf } from './practice';
 
 // Users are Medplum Users: Medplum checks the password, and each user's ProjectMembership carries
@@ -136,7 +136,8 @@ export async function createUser(params: {
   if (params.ownerId) extension.push({ url: HH_EXT.OWNER_ID, valueString: params.ownerId });
 
   if (params.ownerId && !params.practiceId) throw new Error('A team member needs the owner’s practice');
-  const practiceId = params.practiceId ?? (await createPractice(params.name)).id!;
+  const newPractice = params.practiceId ? undefined : await createPractice(params.name);
+  const practiceId = params.practiceId ?? (newPractice?.id as string);
 
   const { practitioner, membership } = await inviteMember({
     practiceId,
@@ -144,6 +145,9 @@ export async function createUser(params: {
     email: params.email,
     password: params.password,
     extension,
+  }).catch(async (err) => {
+    if (newPractice?.id) await fhirDelete('Organization', newPractice.id).catch(() => undefined);
+    throw err;
   });
 
   return {

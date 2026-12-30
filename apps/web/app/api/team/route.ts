@@ -47,8 +47,8 @@ export const POST = withAuth(async (req: NextRequest, session) => {
   let user;
   try {
     user = await createUser({
-      name,
-      email,
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
       password,
       role: 'practitioner',
       ownerId: session.user.practitionerId,

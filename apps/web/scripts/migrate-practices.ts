@@ -12,7 +12,7 @@
  */
 import type { AccessPolicy, Appointment, ClinicalImpression, AuditEvent, Organization, Patient, Practitioner, ProjectMembership, Task } from '@medplum/fhirtypes';
 import { HH_EXT } from '@hh/fhir';
-import { PRACTICE_POLICY_TAG, practicePolicy } from '../lib/practice-policy';
+import { isPolicyCurrent, PRACTICE_POLICY_TAG, practicePolicy } from '../lib/practice-policy';
 import { assertLocalMedplum, client, PROJECT_ID, searchAll, serviceToken } from './medplum-dev';
 
 async function main(): Promise<void> {
@@ -46,6 +46,7 @@ async function main(): Promise<void> {
   const policy =
     (await searchAll<AccessPolicy>(call, `/fhir/R4/AccessPolicy?_tag=${encodeURIComponent(`${system}|${code}`)}`))[0] ??
     (await call<AccessPolicy>('POST', '/fhir/R4/AccessPolicy', practicePolicy()));
+  if (!isPolicyCurrent(policy)) await call('PUT', `/fhir/R4/AccessPolicy/${policy.id}`, { ...practicePolicy(), id: policy.id });
 
   const practitioners = await searchAll<Practitioner>(call, '/fhir/R4/Practitioner?_count=1000');
   const memberships = await searchAll<ProjectMembership>(call, '/fhir/R4/ProjectMembership?_count=1000');
@@ -94,6 +95,7 @@ async function main(): Promise<void> {
         lastName: rest.join(' ') || firstName,
         email,
         password,
+        scope: 'project',
         sendEmail: false,
         membership: {
           profile: { reference: `Practitioner/${p.id}` },

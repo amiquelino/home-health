@@ -1,7 +1,7 @@
 import 'server-only';
 import type { AccessPolicy, Extension, Organization, Practitioner, ProjectMembership, Reference } from '@medplum/fhirtypes';
-import { fhirCreate, fhirSearch, medplumFetch } from './medplum-client';
-import { PRACTICE_POLICY_TAG, practicePolicy } from './practice-policy';
+import { fhirCreate, fhirDelete, fhirSearch, fhirUpdate, medplumFetch } from './medplum-client';
+import { isPolicyCurrent, PRACTICE_POLICY_TAG, practicePolicy } from './practice-policy';
 
 /**
  * A practice is a Medplum Organization. Its records carry it in `meta.accounts`, and each user's
@@ -14,13 +14,22 @@ import { PRACTICE_POLICY_TAG, practicePolicy } from './practice-policy';
 
 let policyRef: Promise<Reference<AccessPolicy>> | undefined;
 
-/** The practice AccessPolicy, created on first use. Found by its tag, never by name. */
+/**
+ * The practice AccessPolicy, found by its tag (never by name), created on first use and brought
+ * up to date when `practicePolicy()` has changed since it was stored.
+ */
 export function practicePolicyRef(): Promise<Reference<AccessPolicy>> {
   policyRef ??= (async () => {
     const { system, code } = PRACTICE_POLICY_TAG;
-    const found = await fhirSearch<AccessPolicy>('AccessPolicy', { _tag: `${system}|${code}` });
-    const policy = found[0] ?? (await fhirCreate<AccessPolicy>('AccessPolicy', practicePolicy()));
-    return { reference: `AccessPolicy/${policy.id}` };
+    const [stored] = await fhirSearch<AccessPolicy>('AccessPolicy', { _tag: `${system}|${code}` });
+    if (!stored) {
+      const created = await fhirCreate<AccessPolicy>('AccessPolicy', practicePolicy());
+      return { reference: `AccessPolicy/${created.id}` };
+    }
+    if (!isPolicyCurrent(stored)) {
+      await fhirUpdate<AccessPolicy>('AccessPolicy', stored.id as string, { ...practicePolicy(), id: stored.id });
+    }
+    return { reference: `AccessPolicy/${stored.id}` };
   })().catch((err) => {
     policyRef = undefined;
     throw err;
@@ -100,6 +109,9 @@ export async function inviteMember(params: {
       lastName: rest.join(' ') || firstName,
       email: params.email,
       password: params.password,
+      // Project-scoped: a server-scoped invite reuses any existing Medplum User with this e-mail
+      // and ignores the password given here.
+      scope: 'project',
       sendEmail: false,
       membership: {
         profile: { reference: `Practitioner/${practitioner.id}` },
@@ -112,12 +124,15 @@ export async function inviteMember(params: {
       },
     }),
   });
-  if (res.status === 409) throw new EmailTakenError();
-  if (!res.ok) throw new Error(`Medplum invite error: ${res.status}`);
-  const membership = (await res.json()) as ProjectMembership;
-  // A membership without a policy has full project access: refuse to go on if Medplum dropped it.
-  if (!membership.access?.some((a) => a.policy?.reference === policy.reference)) {
-    throw new Error('Medplum invite returned a membership without the practice policy');
+  const membership = res.ok ? ((await res.json()) as ProjectMembership) : undefined;
+  // A membership without a policy has full project access: never keep one.
+  const hasPolicy = membership?.access?.some((a) => a.policy?.reference === policy.reference);
+  if (membership?.id && !hasPolicy) await fhirDelete('ProjectMembership', membership.id);
+  if (!membership || !hasPolicy) {
+    // Leave nothing behind that would make the e-mail look taken on the next attempt.
+    if (!params.profile) await fhirDelete('Practitioner', practitioner.id as string).catch(() => undefined);
+    if (res.status === 409) throw new EmailTakenError();
+    throw new Error(res.ok ? 'Medplum invite returned a membership without the practice policy' : `Medplum invite error: ${res.status}`);
   }
   return { practitioner, membership };
 }

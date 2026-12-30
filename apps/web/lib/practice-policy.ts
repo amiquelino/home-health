@@ -9,17 +9,21 @@ export const PRACTICE_POLICY_TAG = {
   code: 'practice-v1',
 };
 
-/** Resource types a practice user works with. Every rule is limited to the practice's records. */
-const PRACTICE_RESOURCE_TYPES = [
-  'Patient',
-  'Appointment',
-  'ClinicalImpression',
-  'Task',
-  'Communication',
-  'AuditEvent',
-  'Practitioner',
-  'Organization',
-] as const;
+/**
+ * Resource types a practice user works with, each limited to the practice's records. The
+ * practice's Organization and Practitioners are read-only: profile, payment and team changes go
+ * through app routes that check the session and write with the service client.
+ */
+const PRACTICE_RESOURCES: { resourceType: string; readonly?: boolean }[] = [
+  { resourceType: 'Patient' },
+  { resourceType: 'Appointment' },
+  { resourceType: 'ClinicalImpression' },
+  { resourceType: 'Task' },
+  { resourceType: 'Communication' },
+  { resourceType: 'AuditEvent' },
+  { resourceType: 'Practitioner', readonly: true },
+  { resourceType: 'Organization', readonly: true },
+];
 
 /** `%practice` is the practice Organization, from each membership's `access.parameter`. */
 export function practicePolicy(): AccessPolicy {
@@ -27,9 +31,17 @@ export function practicePolicy(): AccessPolicy {
     resourceType: 'AccessPolicy',
     name: 'Home Health practice',
     meta: { tag: [PRACTICE_POLICY_TAG] },
-    resource: PRACTICE_RESOURCE_TYPES.map((resourceType) => ({
+    resource: PRACTICE_RESOURCES.map(({ resourceType, readonly }) => ({
       resourceType,
       criteria: `${resourceType}?_compartment=%practice`,
+      ...(readonly && { readonly }),
     })),
   };
+}
+
+/** True when a stored policy already grants exactly what `practicePolicy()` grants. */
+export function isPolicyCurrent(stored: AccessPolicy): boolean {
+  const rules = (p: AccessPolicy) =>
+    JSON.stringify((p.resource ?? []).map((r) => [r.resourceType, r.criteria ?? '', !!r.readonly]));
+  return rules(stored) === rules(practicePolicy());
 }

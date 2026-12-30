@@ -108,6 +108,11 @@ export async function fhirCreate<T>(
   return res.json();
 }
 
+export async function fhirDelete(resourceType: string, id: string, projectId?: string): Promise<void> {
+  const res = await medplumFetch(`/fhir/R4/${resourceType}/${id}`, { method: 'DELETE' }, projectId);
+  if (!res.ok && res.status !== 404 && res.status !== 410) throw new Error(`FHIR delete error: ${res.status}`);
+}
+
 /** Thrown by `fhirUpdate` on a 412 when `ifMatch` was given — the resource changed since it was read. */
 export class VersionConflictError extends Error {
   constructor(resourceType: string, id: string) {
