@@ -1,20 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch, fhirCreate, fhirGet } from '@/lib/medplum-client';
+import { canAccessPatient, isAppointmentVisible, requestedPractitionerIds, visiblePractitionerIds } from '@/lib/team-scope';
 import { toFHIRAppointment, fromFHIRAppointment, getExtension } from '@hh/fhir';
-import { HH_EXT } from '@hh/fhir';
-import type { Appointment, Practitioner } from '@medplum/fhirtypes';
-
-async function getTeamIds(ownerPractitionerId: string, projectId: string): Promise<string[]> {
-  const all = await fhirSearch<Practitioner>('Practitioner', { _count: '100' }, projectId);
-  const memberIds = all
-    .filter(p =>
-      p.active !== false &&
-      p.extension?.some(e => e.url === HH_EXT.OWNER_ID && e.valueString === ownerPractitionerId)
-    )
-    .map(p => p.id!);
-  return [ownerPractitionerId, ...memberIds];
-}
+import type { Appointment, Patient, Practitioner } from '@medplum/fhirtypes';
 
 export const GET = withAuth(async (req: NextRequest, session) => {
   const { searchParams } = req.nextUrl;
@@ -35,20 +24,15 @@ export const GET = withAuth(async (req: NextRequest, session) => {
       actor: `Patient/${patientIdParam}`,
     };
     if (dateFilter.length) params['date'] = dateFilter;
-    const results = await fhirSearch<Appointment>('Appointment', params, session.user.projectId);
-    return NextResponse.json(results.map(fromFHIRAppointment));
+    const [results, visible] = await Promise.all([
+      fhirSearch<Appointment>('Appointment', params, session.user.projectId),
+      visiblePractitionerIds(session),
+    ]);
+    // The patient id comes from the request: keep only this practice's (or user's) appointments.
+    return NextResponse.json(results.filter((a) => isAppointmentVisible(a, visible)).map(fromFHIRAppointment));
   }
 
-  let practitionerIds: string[];
-  if (practitionersParam && session.user.role === 'owner') {
-    if (practitionersParam === 'all') {
-      practitionerIds = await getTeamIds(session.user.practitionerId, session.user.projectId);
-    } else {
-      practitionerIds = practitionersParam.split(',').filter(Boolean);
-    }
-  } else {
-    practitionerIds = [session.user.practitionerId];
-  }
+  const practitionerIds = await requestedPractitionerIds(session, practitionersParam);
 
   const results = await Promise.all(
     practitionerIds.map(pid => {
@@ -75,6 +59,11 @@ export const POST = withAuth(async (req: NextRequest, session) => {
   if (!start) return NextResponse.json({ error: 'Data/hora é obrigatória' }, { status: 400 });
   if (!end) return NextResponse.json({ error: 'Duração é obrigatória' }, { status: 400 });
 
+  const patient = await fhirGet<Patient>('Patient', patientId, session.user.projectId).catch(() => undefined);
+  if (!(await canAccessPatient(session, patient))) {
+    return NextResponse.json({ error: 'Paciente não encontrado' }, { status: 404 });
+  }
+
   let practitionerId = session.user.practitionerId;
   let practitionerName = session.user.name ?? '';
 
@@ -83,8 +72,8 @@ export const POST = withAuth(async (req: NextRequest, session) => {
       return NextResponse.json({ error: 'Sem permissão' }, { status: 403 });
     }
     // Verify the practitioner belongs to this owner's team
-    const teamIds = await getTeamIds(session.user.practitionerId, session.user.projectId);
-    if (!teamIds.includes(bodyPractitionerId)) {
+    const visible = await visiblePractitionerIds(session);
+    if (!visible.has(bodyPractitionerId)) {
       return NextResponse.json({ error: 'Profissional não encontrado na equipe' }, { status: 403 });
     }
     practitionerId = bodyPractitionerId;
