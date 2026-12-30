@@ -34,9 +34,12 @@ Status legend: **confirmed**, **proposed**, **open** (as in tenancy-design.md).
 
 - **Confirmed (current behaviour):** an owner sees the whole practice; a professional sees
   patients registered to them and patients booked with them (`canAccessPatient`).
-- **Open: should a professional see every patient of the practice?** Small clinics often share
-  patients between professionals. Blocks: the professional's policy (compartment by practice vs.
-  by practitioner).
+- **Confirmed (user, 2026-12-30): keep it.** A professional does not see every patient of the
+  practice, only their own and those booked with them.
+- **Proposed: the AccessPolicy enforces the practice boundary only.** "Own patients plus patients
+  booked with me" is not one `_compartment` criterion, and per-professional accounts would drop
+  the booked-with-me patients. The within-practice scope stays in `lib/team-scope.ts`, on top of
+  the policy.
 
 ### Tenant scope, if applicable
 
@@ -64,13 +67,13 @@ Status legend: **confirmed**, **proposed**, **open** (as in tenancy-design.md).
 - **Proposed:** only the service client is project admin. Owners administer their team through
   BFF routes, never with project-admin rights.
 
-### Sign-in (blocks the AccessPolicy)
+### Sign-in
 
-- **Open: move sign-in to Medplum Users.** For Medplum to enforce a policy, each request must run
-  as the user's membership: BFF calls with `X-Medplum-On-Behalf-Of: <ProjectMembership>` from the
-  admin client, or the user's own Medplum token. Today passwords are a scrypt hash in a
-  Practitioner extension, which a Practitioner-read policy would expose. Blocks: every step of the
-  migration after creating Organizations.
+- **Confirmed (user, 2026-12-30): sign-in moves to Medplum Users.** Each user gets a Medplum User
+  and a ProjectMembership with the practice policy; the BFF sends
+  `X-Medplum-On-Behalf-Of: <ProjectMembership>` from the admin client, so the policy applies to
+  every user request. The password-hash extension on Practitioner goes away. There are no real
+  users yet, so no hash migration: local demo data is re-seeded.
 
 ## Patient and caregiver access
 

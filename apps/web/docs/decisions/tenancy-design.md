@@ -38,13 +38,11 @@ user has not asked to change it), **proposed** (agent recommendation, waiting fo
 
 ### Choose the Patient and project model
 
-- **Proposed: B — separate Patient per practice, one project.** It is what the data already is: a
-  patient registered in two practices is two Patient resources. No migration of identities, and it
-  works on Medplum's hosted service as well as self-hosted.
-- **Open: B or C (project per practice).** C gives the strongest isolation (separate admin,
-  separate ClientApplications) but needs self-hosting with project creation per signup, one
-  service client per project, and moving every practice's data into its own project.
-  Blocks: the migration plan and the AccessPolicy work in [access-control.md](./access-control.md).
+- **Confirmed (user, 2026-12-30): B — separate Patient per practice, one project.** It is what
+  the data already is: a patient registered in two practices is two Patient resources. No
+  migration of identities, and it works on Medplum's hosted service as well as self-hosted.
+  C (project per practice) was rejected: it needs self-hosting with project creation per signup
+  and one service client per project, for isolation B also gives once the AccessPolicy is in place.
 
 ### Choose clinical sharing separately
 
@@ -64,10 +62,10 @@ user has not asked to change it), **proposed** (agent recommendation, waiting fo
 ### How the data model affects sign-in
 
 With B and one project, each user needs a Medplum identity (User + ProjectMembership with a
-parameterized AccessPolicy) for Medplum to enforce the boundary. See the open item on sign-in in
+parameterized AccessPolicy) for Medplum to enforce the boundary. See the sign-in decision in
 [access-control.md](./access-control.md).
 
-## Before you implement — migration plan (proposed, after the open items above)
+## Before you implement — migration plan (proposed)
 
 1. Create one `Organization` per owner; record it on the owner and team members.
 2. `$set-accounts` on each practice's Patients (with `propagate: true`) and Practitioners. Check
