@@ -66,6 +66,8 @@ async function writeStorageState(
       sub: 'test-sub',
       practitionerId: 'prac-test',
       projectId: 'proj-test',
+      membershipId: 'membership-test',
+      practiceId: 'practice-test',
       role: 'owner',
       subscriptionPlan: 'clinic',
       ...access,

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createUser } from '@/lib/users';
+import { createUser, EmailTakenError } from '@/lib/users';
 
 export async function POST(req: NextRequest) {
   const body = await req.json();
@@ -15,7 +15,8 @@ export async function POST(req: NextRequest) {
     const user = await createUser({ name: name.trim(), email: email.trim().toLowerCase(), password });
     return NextResponse.json({ id: user.id }, { status: 201 });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Erro ao criar conta';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    if (err instanceof EmailTakenError) return NextResponse.json({ error: err.message }, { status: 409 });
+    console.error('[signup] failed', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Erro ao criar conta' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
 import { isTeamMemberOf } from '@/lib/team-scope';
+import { deactivateMembership } from '@/lib/users';
 import { setExtension } from '@hh/fhir';
 import type { Practitioner } from '@medplum/fhirtypes';
 
@@ -20,10 +21,12 @@ export const DELETE = withAuth(async (
     return NextResponse.json({ error: 'Não é possível remover o proprietário' }, { status: 400 });
   }
 
-  const practitioner = await fhirGet<Practitioner>('Practitioner', practitionerId, session.user.projectId);
+  const practitioner = await fhirGet<Practitioner>('Practitioner', practitionerId, session.user.projectId).catch(
+    () => undefined
+  );
 
   // Only the owner's own team: every practice's practitioners share the project.
-  if (!isTeamMemberOf(practitioner, session.user.practitionerId)) {
+  if (!practitioner || !isTeamMemberOf(practitioner, session.user.practitionerId)) {
     return NextResponse.json({ error: 'Profissional não encontrado' }, { status: 404 });
   }
 
@@ -37,6 +40,8 @@ export const DELETE = withAuth(async (
     { ...practitioner, active: false, extension: exts },
     session.user.projectId,
   );
+
+  await deactivateMembership(practitionerId);
 
   return NextResponse.json({ ok: true });
 });

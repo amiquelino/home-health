@@ -8,6 +8,10 @@ Run from this directory, or from the repo root with `--workspace=@hh/web`.
 
 - `./dev.sh` — starts the background services from `docker-compose.dev.yml` (Postgres + Redis for the local Medplum server; `HH_AGENT=1 ./dev.sh` also starts Ollama, pulls the agent model and sets `CONFIRMATION_AGENT_MODE=on` unless already set, e.g. to `shadow`), clears the Turbopack cache, then runs `npm run dev`
 - `npm run dev` — start dev server (localhost:3000, falls back to 3001)
+- Practices and sign-in (once per local Medplum): users are Medplum Users, each practice is an `Organization`, and the app's client must be a project admin:
+  - `MEDPLUM_SUPERADMIN_EMAIL=… MEDPLUM_SUPERADMIN_PASSWORD=… npm run medplum:make-admin` — makes the app's ClientApplication a project admin (signs in as the local super admin)
+  - `DEMO_PASSWORD=… npm run migrate:practices` — moves data from before practices (Practitioner password hashes, records without `meta.accounts`) to practices; every migrated user signs in with `DEMO_PASSWORD`. Idempotent
+  - `infrastructure/docker/medplum.config.json` sets `appBaseUrl` (invite fails without it) and raises `defaultLoginRateLimit` (Medplum allows 5 logins per minute per IP, and every login comes from the app). Restart `docker-medplum-server-1` after changing it
 - Local e-mail loop: `./dev.sh` also starts Mailpit (inbox at http://localhost:8025). Set `EMAIL_PROVIDER=smtp`, `SMTP_HOST=localhost`, `SMTP_PORT=1025`, `WEBHOOK_SECRET` and `EMAIL_CONFIRM_SECRET` in `.env.local`, then:
   - `npm run email:bridge` — keeps running; forwards replies that land in Mailpit to `/api/webhooks/email`, as a provider's inbound route would
   - `npm run email:reply -- "sim" [--to <patient e-mail>] [--message-id <id>]` — replies as the patient to the latest reminder (`--message-id` repeats one, to test redelivery)

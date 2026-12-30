@@ -1,0 +1,132 @@
+import 'server-only';
+import type { AccessPolicy, Extension, Organization, Practitioner, ProjectMembership, Reference } from '@medplum/fhirtypes';
+import { fhirCreate, fhirSearch, medplumFetch } from './medplum-client';
+import { PRACTICE_POLICY_TAG, practicePolicy } from './practice-policy';
+
+/**
+ * A practice is a Medplum Organization. Its records carry it in `meta.accounts`, and each user's
+ * ProjectMembership grants the practice AccessPolicy with the Organization as `%practice`. See
+ * docs/decisions/tenancy-design.md and access-control.md.
+ *
+ * The service client must be a project admin: inviting users, setting accounts and acting on
+ * behalf of a membership all need it.
+ */
+
+let policyRef: Promise<Reference<AccessPolicy>> | undefined;
+
+/** The practice AccessPolicy, created on first use. Found by its tag, never by name. */
+export function practicePolicyRef(): Promise<Reference<AccessPolicy>> {
+  policyRef ??= (async () => {
+    const { system, code } = PRACTICE_POLICY_TAG;
+    const found = await fhirSearch<AccessPolicy>('AccessPolicy', { _tag: `${system}|${code}` });
+    const policy = found[0] ?? (await fhirCreate<AccessPolicy>('AccessPolicy', practicePolicy()));
+    return { reference: `AccessPolicy/${policy.id}` };
+  })().catch((err) => {
+    policyRef = undefined;
+    throw err;
+  });
+  return policyRef;
+}
+
+export function practiceAccounts(practiceId: string): Reference[] {
+  return [{ reference: `Organization/${practiceId}` }];
+}
+
+async function setAccounts(path: string, practiceId: string, propagate = false): Promise<void> {
+  const res = await medplumFetch(`/fhir/R4/${path}/$set-accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/fhir+json' },
+    body: JSON.stringify({
+      resourceType: 'Parameters',
+      parameter: [
+        { name: 'accounts', valueReference: { reference: `Organization/${practiceId}` } },
+        ...(propagate ? [{ name: 'propagate', valueBoolean: true }] : []),
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`$set-accounts error: ${res.status}`);
+}
+
+/** Creates the practice Organization, inside its own compartment so its members can read it. */
+export async function createPractice(name: string): Promise<Organization> {
+  const org = await fhirCreate<Organization>('Organization', { resourceType: 'Organization', name });
+  await setAccounts(`Organization/${org.id}`, org.id as string);
+  return org;
+}
+
+/** Assigns an existing resource (and, for a Patient, its compartment) to a practice. Admin only. */
+export function assignToPractice(reference: string, practiceId: string, propagate = false): Promise<void> {
+  return setAccounts(reference, practiceId, propagate);
+}
+
+export class EmailTakenError extends Error {
+  constructor() {
+    super('E-mail já cadastrado');
+  }
+}
+
+/**
+ * Creates a practice member: a Practitioner in the practice compartment, a Medplum User with
+ * this password, and a ProjectMembership granting the practice policy. No invite e-mail is sent.
+ * Pass `profile` to attach a Practitioner that already exists (dev migration).
+ */
+export async function inviteMember(params: {
+  practiceId: string;
+  name: string;
+  email: string;
+  password: string;
+  extension: Extension[];
+  profile?: Practitioner;
+}): Promise<{ practitioner: Practitioner; membership: ProjectMembership }> {
+  const projectId = process.env.MEDPLUM_PROJECT_ID!;
+  const policy = await practicePolicyRef();
+
+  const practitioner =
+    params.profile ??
+    (await fhirCreate<Practitioner>('Practitioner', {
+      resourceType: 'Practitioner',
+      meta: { accounts: practiceAccounts(params.practiceId) },
+      name: [{ text: params.name }],
+      telecom: [{ system: 'email', value: params.email }],
+      extension: params.extension,
+    }));
+
+  const [firstName, ...rest] = params.name.trim().split(/\s+/);
+  const res = await medplumFetch(`/admin/projects/${projectId}/invite`, {
+    method: 'POST',
+    body: JSON.stringify({
+      resourceType: 'Practitioner',
+      firstName,
+      lastName: rest.join(' ') || firstName,
+      email: params.email,
+      password: params.password,
+      sendEmail: false,
+      membership: {
+        profile: { reference: `Practitioner/${practitioner.id}` },
+        access: [
+          {
+            policy,
+            parameter: [{ name: 'practice', valueReference: { reference: `Organization/${params.practiceId}` } }],
+          },
+        ],
+      },
+    }),
+  });
+  if (res.status === 409) throw new EmailTakenError();
+  if (!res.ok) throw new Error(`Medplum invite error: ${res.status}`);
+  const membership = (await res.json()) as ProjectMembership;
+  // A membership without a policy has full project access: refuse to go on if Medplum dropped it.
+  if (!membership.access?.some((a) => a.policy?.reference === policy.reference)) {
+    throw new Error('Medplum invite returned a membership without the practice policy');
+  }
+  return { practitioner, membership };
+}
+
+/** The practice a membership is granted, from its `practice` access parameter. */
+export function practiceIdOf(membership: ProjectMembership | undefined): string | undefined {
+  for (const access of membership?.access ?? []) {
+    const ref = access.parameter?.find((p) => p.name === 'practice')?.valueReference?.reference;
+    if (ref?.startsWith('Organization/')) return ref.slice('Organization/'.length);
+  }
+  return undefined;
+}

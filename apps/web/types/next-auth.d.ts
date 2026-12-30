@@ -5,6 +5,8 @@ declare module 'next-auth' {
   interface User {
     practitionerId: string;
     projectId: string;
+    membershipId: string;
+    practiceId: string;
     role: string;
     createdAt: string;
     subscriptionStatus: string;
@@ -18,6 +20,8 @@ declare module 'next-auth' {
       email?: string | null;
       practitionerId: string;
       projectId: string;
+      membershipId: string;
+      practiceId: string;
       role: string;
       createdAt: string;
       subscriptionStatus: string;
@@ -30,6 +34,8 @@ declare module 'next-auth/jwt' {
   interface JWT {
     practitionerId: string;
     projectId: string;
+    membershipId?: string;
+    practiceId?: string;
     role?: string;
     createdAt?: string;
     subscriptionStatus?: string;

@@ -1,37 +1,14 @@
 import 'server-only';
-import { fhirSearch, fhirCreate } from './medplum-client';
-import type { Practitioner } from '@medplum/fhirtypes';
+import { createHash, randomBytes } from 'node:crypto';
+import type { Extension, Practitioner, ProjectMembership } from '@medplum/fhirtypes';
 import { HH_EXT } from '@hh/fhir';
+import { fhirGet, fhirSearch, medplumFetch } from './medplum-client';
+import { createPractice, EmailTakenError, inviteMember, practiceIdOf } from './practice';
 
-// Users are stored as Practitioner resources in Medplum.
-// Password hash is kept in a custom extension.
-// This keeps user management simple without a separate DB.
+// Users are Medplum Users: Medplum checks the password, and each user's ProjectMembership carries
+// the practice AccessPolicy. The Practitioner keeps the app's own fields (role, owner, plan).
 
-const PASSWORD_HASH_EXT = 'https://homehealth.com.br/fhir/StructureDefinition/password-hash';
 const ROLE_EXT = 'https://homehealth.com.br/fhir/StructureDefinition/role';
-
-async function hashPassword(password: string): Promise<string> {
-  // Use Node.js crypto (bcrypt would require native addon — use scrypt instead)
-  const { scrypt, randomBytes } = await import('node:crypto');
-  const salt = randomBytes(16).toString('hex');
-  return new Promise((resolve, reject) => {
-    scrypt(password, salt, 64, (err, key) => {
-      if (err) reject(err);
-      else resolve(`${salt}:${key.toString('hex')}`);
-    });
-  });
-}
-
-async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [salt, hash] = stored.split(':');
-  const { scrypt } = await import('node:crypto');
-  return new Promise((resolve, reject) => {
-    scrypt(password, salt, 64, (err, key) => {
-      if (err) reject(err);
-      else resolve(key.toString('hex') === hash);
-    });
-  });
-}
 
 export interface AppUser {
   id: string;
@@ -39,93 +16,164 @@ export interface AppUser {
   email: string;
   practitionerId: string;
   projectId: string;
+  membershipId: string;
+  practiceId: string;
   role: string;
   createdAt: string;
   subscriptionStatus: string;
   subscriptionPlan: string;
 }
 
-export async function verifyUser(email: string, password: string): Promise<AppUser | null> {
-  const practitioners = await fhirSearch<Practitioner>('Practitioner', {
-    'telecom': `email|${email}`,
+const getBase = () => process.env.MEDPLUM_BASE_URL!.replace(/\/$/, '');
+
+/**
+ * Signs in through Medplum's password login and returns the membership it resolved to. The
+ * short-lived Medplum token is used once, to read the membership, and then revoked: the app's
+ * own session carries the membership id, and requests act on its behalf.
+ */
+async function medplumPasswordLogin(email: string, password: string): Promise<ProjectMembership | null> {
+  const verifier = randomBytes(32).toString('base64url');
+  const loginRes = await fetch(`${getBase()}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email,
+      password,
+      clientId: process.env.MEDPLUM_CLIENT_ID,
+      projectId: process.env.MEDPLUM_PROJECT_ID,
+      scope: 'openid',
+      codeChallenge: createHash('sha256').update(verifier).digest('base64url'),
+      codeChallengeMethod: 'S256',
+    }),
   });
+  if (!loginRes.ok) return null;
+  const { code } = (await loginRes.json()) as { code?: string };
+  // No code: wrong credentials, or a login that needs a project choice (not a practice user).
+  if (!code) return null;
 
-  const practitioner = practitioners.find(p =>
-    p.telecom?.some(t => t.system === 'email' && t.value === email)
-  );
+  const tokenRes = await fetch(`${getBase()}/oauth2/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: verifier,
+      client_id: process.env.MEDPLUM_CLIENT_ID!,
+    }),
+  });
+  if (!tokenRes.ok) return null;
+  const { access_token: token } = (await tokenRes.json()) as { access_token?: string };
+  if (!token) return null;
 
-  if (!practitioner) return null;
+  try {
+    const meRes = await fetch(`${getBase()}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!meRes.ok) return null;
+    const me = (await meRes.json()) as { membership?: ProjectMembership };
+    if (!me.membership?.id) return null;
+    // /auth/me leaves out `access`; the practice parameter is read from the stored membership.
+    return await fhirGet<ProjectMembership>('ProjectMembership', me.membership.id);
+  } finally {
+    await fetch(`${getBase()}/oauth2/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(
+      () => undefined
+    );
+  }
+}
 
-  const storedHash = practitioner.extension?.find(e => e.url === PASSWORD_HASH_EXT)?.valueString;
-  if (!storedHash) return null;
+const ext = (p: Practitioner, url: string) => p.extension?.find((e) => e.url === url)?.valueString;
 
-  const valid = await verifyPassword(password, storedHash);
-  if (!valid) return null;
+export async function verifyUser(email: string, password: string): Promise<AppUser | null> {
+  const membership = await medplumPasswordLogin(email, password);
+  const practiceId = practiceIdOf(membership ?? undefined);
+  const profile = membership?.profile?.reference;
+  if (!membership?.id || !practiceId || !profile?.startsWith('Practitioner/')) return null;
 
-  const projectId = practitioner.extension?.find(e => e.url === HH_EXT.PROJECT_ID)?.valueString
-    ?? process.env.MEDPLUM_PROJECT_ID!;
-  const role = practitioner.extension?.find(e => e.url === ROLE_EXT)?.valueString ?? 'practitioner';
-  const createdAt = practitioner.extension?.find(e => e.url === HH_EXT.CREATED_AT)?.valueString
-    ?? practitioner.meta?.lastUpdated
-    ?? new Date().toISOString();
-  const subscriptionStatus = practitioner.extension?.find(e => e.url === HH_EXT.SUBSCRIPTION_STATUS)?.valueString
-    ?? 'trial';
-  const subscriptionPlan = practitioner.extension?.find(e => e.url === HH_EXT.SUBSCRIPTION_PLAN)?.valueString
-    ?? 'starter';
+  const practitioner = await fhirGet<Practitioner>('Practitioner', profile.slice('Practitioner/'.length));
+  if (practitioner.active === false) return null;
 
   return {
     id: practitioner.id!,
     name: practitioner.name?.[0]?.text ?? email,
     email,
     practitionerId: practitioner.id!,
-    projectId,
-    role,
-    createdAt,
-    subscriptionStatus,
-    subscriptionPlan,
+    projectId: process.env.MEDPLUM_PROJECT_ID!,
+    membershipId: membership.id,
+    practiceId,
+    role: ext(practitioner, ROLE_EXT) ?? 'practitioner',
+    createdAt: ext(practitioner, HH_EXT.CREATED_AT) ?? practitioner.meta?.lastUpdated ?? new Date().toISOString(),
+    subscriptionStatus: ext(practitioner, HH_EXT.SUBSCRIPTION_STATUS) ?? 'trial',
+    subscriptionPlan: ext(practitioner, HH_EXT.SUBSCRIPTION_PLAN) ?? 'starter',
   };
 }
 
+/** True when a practitioner (of any practice) already uses this e-mail. */
+export async function isEmailTaken(email: string): Promise<boolean> {
+  const found = await fhirSearch<Practitioner>('Practitioner', { telecom: `email|${email}` });
+  return found.length > 0;
+}
+
+/**
+ * Creates a user. Without `ownerId` this is a signup: a new practice is created and the user
+ * owns it. With `ownerId` (and that owner's `practiceId`) the user joins the owner's team.
+ */
 export async function createUser(params: {
   name: string;
   email: string;
   password: string;
   role?: string;
-  projectId?: string;
   ownerId?: string;
+  practiceId?: string;
 }): Promise<AppUser> {
-  const passwordHash = await hashPassword(params.password);
+  if (await isEmailTaken(params.email)) throw new EmailTakenError();
+
   const role = params.role ?? 'owner';
-  const projectId = params.projectId ?? process.env.MEDPLUM_PROJECT_ID!;
-
-  const extensions: Array<{ url: string; valueString: string }> = [
-    { url: PASSWORD_HASH_EXT, valueString: passwordHash },
+  const createdAt = new Date().toISOString();
+  const subscriptionStatus = role === 'owner' ? 'trial' : 'active';
+  const extension: Extension[] = [
     { url: ROLE_EXT, valueString: role },
-    { url: HH_EXT.PROJECT_ID, valueString: projectId },
-    { url: HH_EXT.CREATED_AT, valueString: new Date().toISOString() },
-    { url: HH_EXT.SUBSCRIPTION_STATUS, valueString: role === 'owner' ? 'trial' : 'active' },
+    { url: HH_EXT.CREATED_AT, valueString: createdAt },
+    { url: HH_EXT.SUBSCRIPTION_STATUS, valueString: subscriptionStatus },
   ];
-  if (params.ownerId) {
-    extensions.push({ url: HH_EXT.OWNER_ID, valueString: params.ownerId });
-  }
+  if (params.ownerId) extension.push({ url: HH_EXT.OWNER_ID, valueString: params.ownerId });
 
-  const practitioner = await fhirCreate<Practitioner>('Practitioner', {
-    resourceType: 'Practitioner',
-    name: [{ text: params.name }],
-    telecom: [{ system: 'email', value: params.email }],
-    extension: extensions,
-  }, projectId);
+  if (params.ownerId && !params.practiceId) throw new Error('A team member needs the owner’s practice');
+  const practiceId = params.practiceId ?? (await createPractice(params.name)).id!;
 
-  const now = new Date().toISOString();
+  const { practitioner, membership } = await inviteMember({
+    practiceId,
+    name: params.name,
+    email: params.email,
+    password: params.password,
+    extension,
+  });
+
   return {
     id: practitioner.id!,
     name: params.name,
     email: params.email,
     practitionerId: practitioner.id!,
-    projectId,
+    projectId: process.env.MEDPLUM_PROJECT_ID!,
+    membershipId: membership.id!,
+    practiceId,
     role,
-    createdAt: now,
-    subscriptionStatus: role === 'owner' ? 'trial' : 'active',
+    createdAt,
+    subscriptionStatus,
     subscriptionPlan: 'starter',
   };
+}
+
+export { EmailTakenError };
+
+/** Deactivating a member must also stop their sign-in: the Practitioner flag alone does not. */
+export async function deactivateMembership(practitionerId: string): Promise<void> {
+  const memberships = await fhirSearch<ProjectMembership>('ProjectMembership', {
+    profile: `Practitioner/${practitionerId}`,
+  });
+  for (const m of memberships) {
+    const res = await medplumFetch(`/fhir/R4/ProjectMembership/${m.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/fhir+json' },
+      body: JSON.stringify({ ...m, active: false }),
+    });
+    if (!res.ok) throw new Error(`Medplum membership update error: ${res.status}`);
+  }
 }
