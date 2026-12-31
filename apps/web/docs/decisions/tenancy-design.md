@@ -65,7 +65,7 @@ With B and one project, each user needs a Medplum identity (User + ProjectMember
 parameterized AccessPolicy) for Medplum to enforce the boundary. See the sign-in decision in
 [access-control.md](./access-control.md).
 
-## Before you implement — migration plan (proposed)
+## Before you implement — migration plan (steps 1–3 done in #74)
 
 1. Create one `Organization` per owner; record it on the owner and team members.
 2. `$set-accounts` on each practice's Patients (with `propagate: true`) and Practitioners. Check

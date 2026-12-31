@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch, fhirCreate } from '@/lib/medplum-client';
+import { inPractice } from '@/lib/practice';
 import { requestedPractitionerIds } from '@/lib/team-scope';
 import { toFHIRPatient, fromFHIRPatient } from '@hh/fhir';
 import { isValidCPF } from '@hh/core';
@@ -64,6 +65,6 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     { id: '', name, phone, cpf, email, birthDate, notes, createdAt: '' },
     session.user.practitionerId,
   );
-  const created = await fhirCreate<Patient>('Patient', fhirPatient, session.user.projectId);
+  const created = await fhirCreate<Patient>('Patient', inPractice(fhirPatient, session.user.practiceId), session.user.projectId);
   return NextResponse.json(fromFHIRPatient(created), { status: 201 });
 });

@@ -1,5 +1,13 @@
 import 'server-only';
-import type { AccessPolicy, Extension, Organization, Practitioner, ProjectMembership, Reference } from '@medplum/fhirtypes';
+import type {
+  AccessPolicy,
+  Extension,
+  Organization,
+  Practitioner,
+  ProjectMembership,
+  Reference,
+  Resource,
+} from '@medplum/fhirtypes';
 import { fhirCreate, fhirDelete, fhirSearch, fhirUpdate, medplumFetch } from './medplum-client';
 import { isPolicyCurrent, PRACTICE_POLICY_TAG, practicePolicy } from './practice-policy';
 
@@ -39,6 +47,24 @@ export function practicePolicyRef(): Promise<Reference<AccessPolicy>> {
 
 export function practiceAccounts(practiceId: string): Reference[] {
   return [{ reference: `Organization/${practiceId}` }];
+}
+
+/**
+ * The resource to create, placed in the practice. Always pass the session's practice (or the
+ * Appointment's, for writes without a user), never anything from the request: the policy does not
+ * stop an admin client from writing another practice's account. Replaces any `meta` it had.
+ */
+export function inPractice<T extends Resource>(resource: T, accounts: Reference[] | string): T {
+  const list = typeof accounts === 'string' ? practiceAccounts(accounts) : accounts;
+  if (!list.length || list.some((a) => !a.reference?.startsWith('Organization/'))) {
+    throw new Error('A practice record needs its practice Organization');
+  }
+  return { ...resource, meta: { accounts: list } };
+}
+
+/** The practice accounts an existing record carries (an Appointment, for confirmation writes). */
+export function accountsOf(resource: Resource | undefined): Reference[] {
+  return (resource?.meta?.accounts ?? []).filter((a) => a.reference?.startsWith('Organization/'));
 }
 
 async function setAccounts(path: string, practiceId: string, propagate = false): Promise<void> {

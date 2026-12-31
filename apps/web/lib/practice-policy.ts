@@ -39,6 +39,15 @@ export function practicePolicy(): AccessPolicy {
   };
 }
 
+/**
+ * Payment provider settings live in a `Basic` with this code (lib/payment-settings.ts). Basic is
+ * deliberately not in the policy, so no user request can read the provider key.
+ */
+export const PAYMENT_SETTINGS_CODE = {
+  system: 'https://homehealth.com.br/fhir/CodeSystem/basic-kind',
+  code: 'payment-settings',
+};
+
 /** True when a stored policy already grants exactly what `practicePolicy()` grants. */
 export function isPolicyCurrent(stored: AccessPolicy): boolean {
   const rules = (p: AccessPolicy) =>

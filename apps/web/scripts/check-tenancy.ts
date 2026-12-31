@@ -123,9 +123,37 @@ async function main(): Promise<void> {
   const note = await api(a.cookie, 'POST', '/api/soap', { patientId: ownId, subjective: 'Relato fictício' });
   check('owner A creates patients, appointments and a note', own.s === 201 && shared.s === 201 && appt.s === 201 && booked.s === 201 && note.s === 201);
 
+  console.log('-- records carry the practice');
+  const practiceA = `Organization/${sa.user?.practiceId}`;
+  const accounts = async (ref: string) =>
+    ((await medplum<{ meta?: { accounts?: { reference?: string }[] } }>('GET', `/fhir/R4/${ref}`)).meta?.accounts ?? []).map(
+      (x) => x.reference
+    );
+  const noteId = (note.j as { id: string }).id;
+  for (const [what, ref] of [
+    ['patient', `Patient/${ownId}`],
+    ['appointment', `Appointment/${apptId}`],
+    ['note', `ClinicalImpression/${noteId}`],
+    ['owner', `Practitioner/${a.id}`],
+    ['team member', `Practitioner/${memberId}`],
+  ] as const) {
+    const acc = await accounts(ref);
+    check(`${what} is in practice A only`, acc.length === 1 && acc[0] === practiceA);
+  }
+
+  console.log('-- payment settings');
+  let r = await api(a.cookie, 'PUT', '/api/settings/payment', { type: 'asaas', apiKey: `chave-ficticia-${tag}` });
+  check('owner A saves a payment provider key', r.s === 200, r);
+  const prac = await medplum<{ extension?: { url: string }[] }>('GET', `/fhir/R4/Practitioner/${a.id}`);
+  check('the key is not on the Practitioner', !(prac.extension ?? []).some((e) => e.url.endsWith('/payment-provider-key')));
+  r = await api(a.cookie, 'GET', '/api/settings/payment');
+  check('owner A sees the provider configured', (r.j as { configured?: boolean }).configured === true, r);
+  r = await api(b.cookie, 'GET', '/api/settings/payment');
+  check('owner B does not', (r.j as { configured?: boolean }).configured === false, r);
+
   console.log('-- practice B against practice A');
   const aTeam = `${a.id},${memberId}`;
-  let r = await api(b.cookie, 'GET', `/api/patients/${ownId}`);
+  r = await api(b.cookie, 'GET', `/api/patients/${ownId}`);
   check('B cannot open an A patient', denied(r), r);
   r = await api(b.cookie, 'PUT', `/api/patients/${ownId}`, { name: 'X', phone: '11999999999' });
   check('B cannot edit an A patient', denied(r), r);

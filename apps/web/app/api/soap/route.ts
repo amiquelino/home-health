@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch, fhirCreate, fhirGet } from '@/lib/medplum-client';
+import { inPractice } from '@/lib/practice';
 import { canAccessPatient } from '@/lib/team-scope';
 import { toFHIRClinicalImpression, fromFHIRClinicalImpression } from '@hh/fhir';
 import type { ClinicalImpression, Patient } from '@medplum/fhirtypes';
@@ -54,7 +55,7 @@ export const POST = withAuth(async (req: NextRequest, session) => {
 
   const created = await fhirCreate<ClinicalImpression>(
     'ClinicalImpression',
-    fhir,
+    inPractice(fhir, session.user.practiceId),
     session.user.projectId,
   );
 

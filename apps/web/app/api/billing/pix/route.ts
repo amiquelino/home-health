@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirGet } from '@/lib/medplum-client';
+import { getPaymentSettings } from '@/lib/payment-settings';
 import { canAccessPatient } from '@/lib/team-scope';
-import { fromFHIRPatient, getExtension } from '@hh/fhir';
+import { fromFHIRPatient } from '@hh/fhir';
 import { getProvider, hasFeature, getAccessStatus } from '@hh/billing';
-import type { ProviderType } from '@hh/billing';
-import type { Patient, Practitioner } from '@medplum/fhirtypes';
+import type { Patient } from '@medplum/fhirtypes';
 
 export const POST = withAuth(async (req: NextRequest, session) => {
   const access = getAccessStatus({
@@ -16,14 +16,7 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     return NextResponse.json({ error: 'Recurso disponível a partir do plano Pro' }, { status: 403 });
   }
 
-  const practitioner = await fhirGet<Practitioner>(
-    'Practitioner',
-    session.user.practitionerId,
-    session.user.projectId,
-  );
-
-  const providerType = getExtension(practitioner, 'PAYMENT_PROVIDER_TYPE') as ProviderType | undefined;
-  const apiKey = getExtension(practitioner, 'PAYMENT_PROVIDER_KEY');
+  const { type: providerType, apiKey } = await getPaymentSettings(session.user.practitionerId);
 
   if (!providerType || !apiKey) {
     return NextResponse.json(

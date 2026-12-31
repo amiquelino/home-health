@@ -10,9 +10,9 @@
  * to the practice, and assigns the confirmation Tasks and AuditEvents that only point at an
  * Appointment. Needs the app client to be a project admin (npm run medplum:make-admin).
  */
-import type { AccessPolicy, Appointment, ClinicalImpression, AuditEvent, Organization, Patient, Practitioner, ProjectMembership, Task } from '@medplum/fhirtypes';
+import type { AccessPolicy, Appointment, Basic, ClinicalImpression, AuditEvent, Organization, Patient, Practitioner, ProjectMembership, Task } from '@medplum/fhirtypes';
 import { HH_EXT } from '@hh/fhir';
-import { isPolicyCurrent, PRACTICE_POLICY_TAG, practicePolicy } from '../lib/practice-policy';
+import { isPolicyCurrent, PAYMENT_SETTINGS_CODE, PRACTICE_POLICY_TAG, practicePolicy } from '../lib/practice-policy';
 import { assertLocalMedplum, client, PROJECT_ID, searchAll, serviceToken } from './medplum-dev';
 
 async function main(): Promise<void> {
@@ -66,6 +66,7 @@ async function main(): Promise<void> {
   let migratedUsers = 0;
   let assignedPatients = 0;
   let fixedDates = 0;
+  let movedKeys = 0;
   for (const owner of owners) {
     const team = [owner, ...practitioners.filter((p) => ext(p, OWNER_EXT) === owner.id)];
     const name = owner.name?.[0]?.text ?? 'Consultório';
@@ -79,8 +80,34 @@ async function main(): Promise<void> {
     }
 
     for (const p of team) {
-      // Drop the old password hash and project id, then put the Practitioner in the practice.
-      const extension = (p.extension ?? []).filter((e) => e.url !== PASSWORD_HASH_EXT && e.url !== PROJECT_EXT);
+      // Payment provider settings move to a Basic resource no user can read (lib/payment-settings).
+      const type = ext(p, HH_EXT.PAYMENT_PROVIDER_TYPE);
+      const key = ext(p, HH_EXT.PAYMENT_PROVIDER_KEY);
+      if (type && key) {
+        const { system: kindSystem, code: kindCode } = PAYMENT_SETTINGS_CODE;
+        const found = await searchAll<Basic>(
+          call,
+          `/fhir/R4/Basic?code=${encodeURIComponent(`${kindSystem}|${kindCode}`)}&subject=Practitioner/${p.id}`
+        );
+        if (!found.length) {
+          await call('POST', '/fhir/R4/Basic', {
+            resourceType: 'Basic',
+            meta: { accounts: [{ reference: `Organization/${orgId}` }] },
+            code: { coding: [PAYMENT_SETTINGS_CODE] },
+            subject: { reference: `Practitioner/${p.id}` },
+            extension: [
+              { url: HH_EXT.PAYMENT_PROVIDER_TYPE, valueString: type },
+              { url: HH_EXT.PAYMENT_PROVIDER_KEY, valueString: key },
+            ],
+          });
+        }
+        movedKeys++;
+      }
+
+      // Drop the old password hash, project id and payment settings, then put the Practitioner in
+      // the practice.
+      const dropped = new Set([PASSWORD_HASH_EXT, PROJECT_EXT, HH_EXT.PAYMENT_PROVIDER_TYPE, HH_EXT.PAYMENT_PROVIDER_KEY]);
+      const extension = (p.extension ?? []).filter((e) => !dropped.has(e.url));
       if (extension.length !== (p.extension ?? []).length) {
         await call('PUT', `/fhir/R4/Practitioner/${p.id}`, { ...p, extension });
       }
@@ -189,7 +216,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `practices: ${owners.length}, users given a Medplum sign-in: ${migratedUsers}, patients assigned: ${assignedPatients}, tasks/audit events assigned: ${assignedOther}, appointment dates fixed: ${fixedDates}, notes fixed: ${fixedNotes}, patients relinked: ${relinkedPatients}`
+    `practices: ${owners.length}, users given a Medplum sign-in: ${migratedUsers}, patients assigned: ${assignedPatients}, tasks/audit events assigned: ${assignedOther}, appointment dates fixed: ${fixedDates}, notes fixed: ${fixedNotes}, patients relinked: ${relinkedPatients}, payment settings moved: ${movedKeys}`
   );
 }
 

@@ -59,9 +59,10 @@ Status legend: **confirmed**, **proposed**, **open** (as in tenancy-design.md).
   practice; read-only Practitioner for their own team; no access to `ClientApplication`,
   `ProjectMembership` or other practices' Practitioners. Owners additionally manage team members
   and payment settings.
-- The password hash is gone from Practitioner (sign-in below). **Proposed: move the payment
-  provider key off Practitioner** before user requests go through the policy: team members will
-  read their colleagues' Practitioners. Blocks: switching reads to On-Behalf-Of.
+- The password hash is gone from Practitioner (sign-in below), and so is the payment provider key
+  (#74): it lives in a `Basic` resource, a type the practice policy doesn't grant, read only by
+  the payment routes with the service client. Team members can read their colleagues'
+  Practitioners, so nothing secret may live there.
 
 ## Administration
 
@@ -108,8 +109,9 @@ Practice policy `X?_compartment=%practice` on a membership; requests from the ad
 - **Confirmed by the spike: the app sets `meta.accounts` from the session's practice on every
   create, and never copies `meta` from a request body.** The policy does not stop an admin
   client from adding another practice's account.
-- **Proposed:** confirmation Tasks carry `for: Patient`, so they inherit the practice; AuditEvents
-  and Communications written without a user get the Appointment's accounts.
+- **Done (#74):** every create sets the practice with `inPractice()` in `lib/practice.ts`: the
+  session's practice for user requests, the Appointment's for confirmation writes (Tasks, now
+  with `for: Patient`, reply Communications and AuditEvents).
 - `/auth/me` leaves `access` out of the membership, so the app reads the stored membership to
   find the practice.
 
