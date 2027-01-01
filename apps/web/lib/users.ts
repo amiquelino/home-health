@@ -2,7 +2,7 @@ import 'server-only';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Extension, Practitioner, ProjectMembership } from '@medplum/fhirtypes';
 import { HH_EXT } from '@hh/fhir';
-import { fhirDelete, fhirGet, fhirSearch, medplumFetch } from './medplum-client';
+import { asService, fhirDelete, fhirGet, fhirSearch, medplumFetch } from './medplum-client';
 import { createPractice, EmailTakenError, inviteMember, practiceIdOf } from './practice';
 
 // Users are Medplum Users: Medplum checks the password, and each user's ProjectMembership carries
@@ -71,7 +71,8 @@ async function medplumPasswordLogin(email: string, password: string): Promise<Pr
     const me = (await meRes.json()) as { membership?: ProjectMembership };
     if (!me.membership?.id) return null;
     // /auth/me leaves out `access`; the practice parameter is read from the stored membership.
-    return await fhirGet<ProjectMembership>('ProjectMembership', me.membership.id);
+    const id = me.membership.id;
+    return await asService(() => fhirGet<ProjectMembership>('ProjectMembership', id));
   } finally {
     await fetch(`${getBase()}/oauth2/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(
       () => undefined
@@ -87,7 +88,7 @@ export async function verifyUser(email: string, password: string): Promise<AppUs
   const profile = membership?.profile?.reference;
   if (!membership?.id || !practiceId || !profile?.startsWith('Practitioner/')) return null;
 
-  const practitioner = await fhirGet<Practitioner>('Practitioner', profile.slice('Practitioner/'.length));
+  const practitioner = await asService(() => fhirGet<Practitioner>('Practitioner', profile.slice('Practitioner/'.length)));
   if (practitioner.active === false) return null;
 
   return {
@@ -105,17 +106,24 @@ export async function verifyUser(email: string, password: string): Promise<AppUs
   };
 }
 
-/** True when a practitioner (of any practice) already uses this e-mail. */
-export async function isEmailTaken(email: string): Promise<boolean> {
-  const found = await fhirSearch<Practitioner>('Practitioner', { telecom: `email|${email}` });
-  return found.length > 0;
+/** True when a practitioner of any practice already uses this e-mail (so it runs as the service). */
+export function isEmailTaken(email: string): Promise<boolean> {
+  return asService(async () => {
+    const found = await fhirSearch<Practitioner>('Practitioner', { telecom: `email|${email}` });
+    return found.length > 0;
+  });
 }
 
 /**
  * Creates a user. Without `ownerId` this is a signup: a new practice is created and the user
  * owns it. With `ownerId` (and that owner's `practiceId`) the user joins the owner's team.
  */
-export async function createUser(params: {
+export function createUser(params: Parameters<typeof createUserAsService>[0]): Promise<AppUser> {
+  // Creating Practitioners, Users and memberships is admin work, also when an owner invites.
+  return asService(() => createUserAsService(params));
+}
+
+async function createUserAsService(params: {
   name: string;
   email: string;
   password: string;
@@ -168,7 +176,27 @@ export async function createUser(params: {
 export { EmailTakenError };
 
 /** Deactivating a member must also stop their sign-in: the Practitioner flag alone does not. */
-export async function deactivateMembership(practitionerId: string): Promise<void> {
+export function deactivateMembership(practitionerId: string): Promise<void> {
+  return asService(() => deactivateMembershipAsService(practitionerId));
+}
+
+// Medplum 5.1 does not refuse an inactive membership under On-Behalf-Of, so every request checks
+// it. Cached briefly per process; a removal in this process takes effect at once.
+const MEMBERSHIP_TTL_MS = 30_000;
+const membershipActive = new Map<string, { active: boolean; until: number }>();
+
+export async function isMembershipActive(membershipId: string): Promise<boolean> {
+  const cached = membershipActive.get(membershipId);
+  if (cached && cached.until > Date.now()) return cached.active;
+  const membership = await asService(() =>
+    fhirGet<ProjectMembership>('ProjectMembership', membershipId).catch(() => undefined)
+  );
+  const active = !!membership && membership.active !== false;
+  membershipActive.set(membershipId, { active, until: Date.now() + MEMBERSHIP_TTL_MS });
+  return active;
+}
+
+async function deactivateMembershipAsService(practitionerId: string): Promise<void> {
   const memberships = await fhirSearch<ProjectMembership>('ProjectMembership', {
     profile: `Practitioner/${practitionerId}`,
   });
@@ -179,5 +207,6 @@ export async function deactivateMembership(practitionerId: string): Promise<void
       body: JSON.stringify({ ...m, active: false }),
     });
     if (!res.ok) throw new Error(`Medplum membership update error: ${res.status}`);
+    if (m.id) membershipActive.set(m.id, { active: false, until: Number.MAX_SAFE_INTEGER });
   }
 }

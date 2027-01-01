@@ -1,4 +1,5 @@
 import 'server-only';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 let _token: string | null = null;
 let _tokenExpiry = 0;
@@ -25,12 +26,37 @@ async function getServiceToken(): Promise<string> {
   return _token!;
 }
 
+/**
+ * Who a Medplum request acts for. Inside `asMember`, FHIR requests carry
+ * `X-Medplum-On-Behalf-Of`, so Medplum applies that membership's practice AccessPolicy. Inside
+ * `asService`, they run with the app's own (project admin) rights: only for work no user may do
+ * directly (sign-in, invites, payment settings, writes to Practitioner). Outside both, the request
+ * has no user (webhooks, public confirmation links, signup) and runs as the service.
+ */
+type Actor = { membershipId: string } | { service: true };
+const actor = new AsyncLocalStorage<Actor>();
+
+export function asMember<T>(membershipId: string, fn: () => Promise<T>): Promise<T> {
+  if (!membershipId) throw new Error('asMember needs a membership id');
+  return actor.run({ membershipId }, fn);
+}
+
+export function asService<T>(fn: () => Promise<T>): Promise<T> {
+  return actor.run({ service: true }, fn);
+}
+
 export async function medplumFetch(
   path: string,
   init: RequestInit = {},
   projectId?: string,
 ): Promise<Response> {
   const token = await getServiceToken();
+  const current = actor.getStore();
+  // On-Behalf-Of only for FHIR: admin routes must act on the app's own account.
+  const onBehalfOf =
+    current && 'membershipId' in current && path.startsWith('/fhir/R4/')
+      ? { 'X-Medplum-On-Behalf-Of': `ProjectMembership/${current.membershipId}` }
+      : undefined;
   return fetch(`${getBase()}${path}`, {
     ...init,
     headers: {
@@ -38,6 +64,7 @@ export async function medplumFetch(
       ...init.headers,
       Authorization: `Bearer ${token}`,
       'X-Medplum-Project': projectId ?? process.env.MEDPLUM_PROJECT_ID!,
+      ...onBehalfOf,
     },
   });
 }

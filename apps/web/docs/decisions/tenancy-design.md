@@ -65,7 +65,7 @@ With B and one project, each user needs a Medplum identity (User + ProjectMember
 parameterized AccessPolicy) for Medplum to enforce the boundary. See the sign-in decision in
 [access-control.md](./access-control.md).
 
-## Before you implement — migration plan (steps 1–3 done in #74)
+## Before you implement — migration plan (done in #74)
 
 1. Create one `Organization` per owner; record it on the owner and team members.
 2. `$set-accounts` on each practice's Patients (with `propagate: true`) and Practitioners. Check
@@ -75,5 +75,7 @@ parameterized AccessPolicy) for Medplum to enforce the boundary. See the sign-in
 4. Create users and memberships with the practice policy, then switch BFF reads to
    `X-Medplum-On-Behalf-Of` (see access-control.md). Keep the service client only for flows
    without a signed-in user: public confirm page, inbound webhooks, signup, team invite.
-5. Run the two-practice isolation check (PR #67) against the policy, then remove the app-layer
-   filters that the policy makes redundant.
+5. Run the two-practice isolation check against the policy (`npm run check:tenancy`, which also
+   reads as practice B straight from Medplum, without the app's checks). **Proposed: keep the
+   app-layer filters** in `lib/team-scope.ts`: they carry the within-practice scope the policy
+   can't express, and they are a second line if a route forgets something.

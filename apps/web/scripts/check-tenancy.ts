@@ -7,7 +7,7 @@
  * checks that practice B, and A's team member, only reach what they should. Each run creates new
  * fictional users and records; nothing is cleaned up. Exits 1 on any failure.
  */
-import { assertLocalMedplum, client, serviceToken } from './medplum-dev';
+import { assertLocalMedplum, BASE, client, PROJECT_ID, serviceToken } from './medplum-dev';
 
 const APP = (process.env.APP_URL ?? 'http://localhost:3000').replace(/\/$/, '');
 const PLAN_EXT = 'https://homehealth.com.br/fhir/StructureDefinition/subscription-plan';
@@ -67,7 +67,8 @@ const denied = (r: Res) => r.s === 404 || r.s === 403 || (r.s === 200 && list(r)
 
 async function main(): Promise<void> {
   assertLocalMedplum();
-  const medplum = client(await serviceToken());
+  const serviceBearer = await serviceToken();
+  const medplum = client(serviceBearer);
   const tag = Date.now();
   const password = `senha-${tag}`;
 
@@ -179,6 +180,29 @@ async function main(): Promise<void> {
   r = await api(b.cookie, 'GET', '/api/tasks');
   check('B sees no A Pendências', r.s === 200 && list(r).length === 0, r);
 
+  r = await api(b.cookie, 'GET', `/patients/${ownId}`);
+  check("B's patient page for an A patient is not found", r.s === 404, r);
+
+  console.log('-- Medplum enforces the practice, without the app checks');
+  const asB = async (path: string) => {
+    const res = await fetch(`${BASE}/fhir/R4/${path}`, {
+      headers: {
+        Authorization: `Bearer ${serviceBearer}`,
+        'X-Medplum-Project': PROJECT_ID,
+        'X-Medplum-On-Behalf-Of': `ProjectMembership/${sb.user?.membershipId}`,
+      },
+    });
+    return { s: res.status, j: (await res.json()) as { entry?: unknown[] } };
+  };
+  r = await asB(`Patient/${ownId}`);
+  check('B reads an A patient by id: not found', r.s === 404, r);
+  r = await asB(`Appointment?patient=Patient/${ownId}`);
+  check('B searches A appointments: none', r.s === 200 && !((r.j as { entry?: unknown[] }).entry ?? []).length, r);
+  r = await asB(`ClinicalImpression?subject=Patient/${ownId}`);
+  check('B searches A notes: none', r.s === 200 && !((r.j as { entry?: unknown[] }).entry ?? []).length, r);
+  r = await asB(`Basic`);
+  check('B lists payment settings: refused or none', r.s === 403 || !((r.j as { entry?: unknown[] }).entry ?? []).length, r);
+
   console.log('-- practice A team member');
   r = await api(m, 'GET', `/api/patients/${ownId}`);
   check("member cannot open the owner's own patient", denied(r), r);
@@ -200,8 +224,12 @@ async function main(): Promise<void> {
   check('the patient stays listed after an edit', r.s === 200 && list(r).some((x) => x.id === ownId), r);
 
   console.log('-- removal');
+  r = await api(m, 'GET', `/api/patients/${sharedId}`);
+  check('member session works before removal', r.s === 200, r);
   r = await api(a.cookie, 'DELETE', `/api/team/${memberId}`);
   check('owner removes the team member', r.s === 200, r);
+  r = await api(m, 'GET', `/api/patients/${sharedId}`);
+  check("the removed member's open session is cut off", r.s !== 200, r);
   check('removed member can no longer sign in', !(await login(memberEmail, password)));
 
   console.log(failures ? `${failures} FAILED` : 'all passed');

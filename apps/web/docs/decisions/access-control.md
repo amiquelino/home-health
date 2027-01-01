@@ -19,10 +19,14 @@ Status legend: **confirmed**, **proposed**, **open** (as in tenancy-design.md).
 
 ### Does this restriction need to prevent API access, or only change what the UI displays?
 
-- **Proposed: Option A, prevent access**, enforced by Medplum AccessPolicy. Clinical data across
-  practices is LGPD-sensitive; a BFF filter is one missed check away from a leak (PR #67 fixed
-  several). Until the policy exists, `lib/team-scope.ts` is the boundary and every id-based route
-  must use it.
+- **Confirmed (user, 2026-12-30; done in #74): Option A, prevent access**, enforced by the Medplum
+  AccessPolicy. Clinical data across practices is LGPD-sensitive; a BFF filter is one missed
+  check away from a leak (#67 fixed several). Every user request runs on behalf of the user's
+  membership: `withAuth` for API routes, `asSignedInUser` for server pages (`lib/with-auth.ts`).
+  `asService` is kept for sign-in, invites and team removal, payment settings and writes to
+  Practitioner (read-only to users); requests without a user (webhooks, public confirmation
+  links, signup) also run as the service. `lib/team-scope.ts` still applies the within-practice
+  scope on top.
 
 ## Data separation and sharing
 
@@ -114,6 +118,10 @@ Practice policy `X?_compartment=%practice` on a membership; requests from the ad
   with `for: Patient`, reply Communications and AuditEvents).
 - `/auth/me` leaves `access` out of the membership, so the app reads the stored membership to
   find the practice.
+- Local Medplum 5.1.13 does **not** refuse an inactive membership under On-Behalf-Of (newer
+  server code does). The app checks the membership on every request, cached 30 s per process, so
+  a removed member is cut off at once on the instance that removed them and within 30 s on
+  others.
 
 ## Patient and caregiver access
 

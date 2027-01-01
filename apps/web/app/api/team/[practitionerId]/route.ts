@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
-import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
+import { asService, fhirGet, fhirUpdate } from '@/lib/medplum-client';
 import { isTeamMemberOf } from '@/lib/team-scope';
 import { deactivateMembership } from '@/lib/users';
 import { setExtension } from '@hh/fhir';
@@ -34,11 +34,14 @@ export const DELETE = withAuth(async (
   const exts = [...(practitioner.extension ?? [])];
   setExtension(exts, 'SUBSCRIPTION_STATUS', 'cancelled');
 
-  await fhirUpdate<Practitioner>(
-    'Practitioner',
-    practitionerId,
-    { ...practitioner, active: false, extension: exts },
-    session.user.projectId,
+  // Practitioner is read-only to users (practice policy); the route has checked the session.
+  await asService(() =>
+    fhirUpdate<Practitioner>(
+      'Practitioner',
+      practitionerId,
+      { ...practitioner, active: false, extension: exts },
+      session.user.projectId,
+    )
   );
 
   await deactivateMembership(practitionerId);
