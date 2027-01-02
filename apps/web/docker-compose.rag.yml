@@ -1,0 +1,25 @@
+# Postgres with pgvector for the retrieval experiment (#69). Its own container and profile, so
+# the Medplum database (postgres:15-alpine) stays unchanged. Holds only fictional eval fixtures.
+#
+#   docker compose -p docker -f apps/web/docker-compose.rag.yml --profile rag up -d --wait
+#   docker compose -p docker -f apps/web/docker-compose.agent.yml exec ollama ollama pull bge-m3
+#   docker compose -p docker -f apps/web/docker-compose.agent.yml exec ollama ollama pull nomic-embed-text
+#
+# Then run `npm run eval:rag --workspace=@hh/web`.
+
+services:
+  rag-postgres:
+    image: pgvector/pgvector:pg16
+    profiles: [rag]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag-eval-local
+      POSTGRES_DB: rag
+    ports:
+      - '127.0.0.1:5433:5432'
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'rag']
+      interval: 2s
+      timeout: 5s
+      retries: 30

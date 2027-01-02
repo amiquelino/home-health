@@ -18,6 +18,7 @@ Run from this directory, or from the repo root with `--workspace=@hh/web`.
   - `npm run email:reply -- "sim" [--to <patient e-mail>] [--message-id <id>]` — replies as the patient to the latest reminder (`--message-id` repeats one, to test redelivery)
   - The first model call after Ollama loads can pass the agent's 30 s timeout and hand off; send any reply once to warm it
 - `npm run eval:agent` — confirmation-agent eval against the local Ollama (`-- --model qwen3:4b --model qwen3:8b` to compare)
+- `npm run eval:rag` — practice Q&A retrieval experiment (#69): templates vs Postgres full text vs pgvector, on fictional fixtures. Needs `docker compose -p docker -f apps/web/docker-compose.rag.yml --profile rag up -d --wait` and the `bge-m3` and `nomic-embed-text` models in Ollama. `-- --blind <file>` adds a blind set, `--sweep` prints thresholds, `--verbose` every mistake. Not in CI, like `eval:agent`
 - `npm run build` — production build
 - `npm run typecheck` — `tsc --noEmit`, must pass before committing
 - `npm run lint` — `eslint . --max-warnings 0`, must pass before committing
