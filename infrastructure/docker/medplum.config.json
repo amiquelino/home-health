@@ -13,6 +13,7 @@
     "host": "redis",
     "port": 6379
   },
+  "appBaseUrl": "http://localhost:3000/",
   "storageBaseUrl": "http://localhost:8103/storage/",
   "allowedOrigins": [
     "http://localhost:3000",
@@ -20,6 +21,7 @@
   ],
   "defaultBotRuntimeVersion": "vmcontext",
   "logLevel": "info",
+  "defaultLoginRateLimit": 60,
   "defaultSuperAdminEmail": "admin@homehealth.local",
   "defaultSuperAdminPassword": "change-me-before-production",
   "registerEnabled": false

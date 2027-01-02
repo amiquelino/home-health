@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
-import { fhirSearch } from '@/lib/medplum-client';
 import { teamOf } from '@/lib/team-scope';
-import { createUser } from '@/lib/users';
+import { createUser, EmailTakenError } from '@/lib/users';
 import { PLAN_LIMITS } from '@hh/core';
 import type { SubscriptionPlan } from '@hh/core';
-import type { Practitioner } from '@medplum/fhirtypes';
 
 const ROLE_EXT = 'https://homehealth.com.br/fhir/StructureDefinition/role';
 
@@ -46,24 +44,20 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     }, { status: 403 });
   }
 
-  // Check email not already taken
-  const emailCheck = await fhirSearch<Practitioner>(
-    'Practitioner',
-    { telecom: `email|${email}` },
-    session.user.projectId
-  );
-  if (emailCheck.length > 0) {
-    return NextResponse.json({ error: 'E-mail já cadastrado' }, { status: 409 });
+  let user;
+  try {
+    user = await createUser({
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
+      password,
+      role: 'practitioner',
+      ownerId: session.user.practitionerId,
+      practiceId: session.user.practiceId,
+    });
+  } catch (err) {
+    if (err instanceof EmailTakenError) return NextResponse.json({ error: err.message }, { status: 409 });
+    throw err;
   }
-
-  const user = await createUser({
-    name,
-    email,
-    password,
-    role: 'practitioner',
-    projectId: session.user.projectId,
-    ownerId: session.user.practitionerId,
-  });
 
   return NextResponse.json({ id: user.practitionerId, name: user.name, email: user.email, role: user.role }, { status: 201 });
 });

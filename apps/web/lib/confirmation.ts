@@ -32,6 +32,7 @@ import {
 } from '@hh/fhir';
 import { classifyReply, confirmationAgentMode } from './confirmationAgent';
 import { fhirCreate, fhirCreateIfNoneExist, fhirGet, fhirSearch, fhirUpdate, VersionConflictError } from './medplum-client';
+import { accountsOf, inPractice } from './practice';
 
 // 14 days is generous relative to typical lead time, but bounded — an abandoned link eventually
 // stops working instead of staying valid forever.
@@ -243,14 +244,14 @@ async function applyDecision(
   if (decision.mutation?.type === 'confirmParticipant') {
     decision = await confirmParticipantWithRetry(payload, appointment, intent, decision);
   } else if (decision.mutation?.type === 'createTask') {
-    const task = await createConfirmationTask(payload, decision.mutation.reason);
+    const task = await createConfirmationTask(payload, appointment, decision.mutation.reason);
     if (replyText && task.id) {
       await storeReply(payload, appointment, task.id, replyText);
       await reopenIfResolved(task, payload.projectId);
     }
   }
 
-  await recordAudit(decision.action, payload.appointmentId, payload.projectId, meta);
+  await recordAudit(decision.action, payload.appointmentId, payload.projectId, meta, appointment);
   return decision;
 }
 
@@ -384,7 +385,7 @@ async function storeReply(
     appointmentId: payload.appointmentId,
     text: text.trim(),
   });
-  await fhirCreate<Communication>('Communication', communication, payload.projectId);
+  await fhirCreate<Communication>('Communication', inAppointmentPractice(communication, appointment), payload.projectId);
 }
 
 /**
@@ -407,10 +408,15 @@ async function reopenIfResolved(task: Task, projectId: string): Promise<void> {
   }
 }
 
-async function createConfirmationTask(payload: ConfirmationTokenPayload, reason: ConfirmationTaskReason): Promise<Task> {
+async function createConfirmationTask(
+  payload: ConfirmationTokenPayload,
+  appointment: Appointment,
+  reason: ConfirmationTaskReason
+): Promise<Task> {
   // Bound to `start` too, so a reschedule (new token, new `start`) doesn't dedupe against a
   // stale request tied to the old time.
   const identifierValue = createHash('sha256').update(`${payload.appointmentId}:${reason}:${payload.start}`).digest('hex');
+  const patientReference = findPatientParticipant(appointment)?.actor?.reference;
 
   const task: Task = {
     resourceType: 'Task',
@@ -422,10 +428,18 @@ async function createConfirmationTask(payload: ConfirmationTokenPayload, reason:
       text: CONFIRMATION_TASK_LABELS[reason],
     },
     focus: { reference: `Appointment/${payload.appointmentId}` },
+    // `for` puts the Task in the patient's compartment, so it follows the patient's practice.
+    ...(patientReference && { for: { reference: patientReference } }),
     authoredOn: new Date().toISOString(),
   };
 
-  return fhirCreateIfNoneExist<Task>('Task', task, TASK_IDENTIFIER_SYSTEM, identifierValue, payload.projectId);
+  return fhirCreateIfNoneExist<Task>(
+    'Task',
+    inAppointmentPractice(task, appointment),
+    TASK_IDENTIFIER_SYSTEM,
+    identifierValue,
+    payload.projectId
+  );
 }
 
 const AUDIT_SUBTYPE_BY_ACTION: Partial<Record<ConfirmationAction, AuditSubtype>> = {
@@ -438,11 +452,26 @@ const AUDIT_SUBTYPE_BY_ACTION: Partial<Record<ConfirmationAction, AuditSubtype>>
   'not-pending': 'not-pending',
 };
 
+/**
+ * Confirmation writes have no signed-in user: they take the Appointment's practice. An
+ * Appointment from before practices has none; the record is then written without one (no user
+ * can read it until `migrate:practices` runs) rather than failing the patient's reply.
+ */
+function inAppointmentPractice<T extends Task | Communication | AuditEvent>(resource: T, appointment: Appointment): T {
+  const accounts = accountsOf(appointment);
+  if (!accounts.length) {
+    console.warn(`[confirmation] Appointment/${appointment.id} has no practice; ${resource.resourceType} written without one`);
+    return resource;
+  }
+  return inPractice(resource, accounts);
+}
+
 async function recordAudit(
   action: ConfirmationAction | 'reminder-sent' | 'reply-received' | 'staff-resolved',
   appointmentId: string,
   projectId: string,
-  meta: Partial<DecisionMeta> & { messageIdHash?: string; staffOutcome?: StaffOutcome } = {}
+  meta: Partial<DecisionMeta> & { messageIdHash?: string; staffOutcome?: StaffOutcome } = {},
+  appointment?: Appointment
 ): Promise<void> {
   const subtype =
     action === 'reminder-sent' || action === 'reply-received' || action === 'staff-resolved'
@@ -450,5 +479,6 @@ async function recordAudit(
       : AUDIT_SUBTYPE_BY_ACTION[action];
   if (!subtype) return;
   const event = buildAuditEvent({ subtype, appointmentId, ...meta });
-  await fhirCreate<AuditEvent>('AuditEvent', event, projectId);
+  const forPractice = appointment ?? (await fhirGet<Appointment>('Appointment', appointmentId, projectId));
+  await fhirCreate<AuditEvent>('AuditEvent', inAppointmentPractice(event, forPractice), projectId);
 }

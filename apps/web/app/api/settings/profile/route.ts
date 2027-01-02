@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
-import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
+import { asService, fhirGet, fhirUpdate } from '@/lib/medplum-client';
 import { getExtension, setExtension, HH_EXT } from '@hh/fhir';
 import type { Practitioner } from '@medplum/fhirtypes';
 
@@ -66,15 +66,18 @@ export const PUT = withAuth(async (req: NextRequest, session) => {
     setExtension(exts, 'DEFAULT_PRICE', String(parseFloat(defaultPrice)));
   }
 
-  await fhirUpdate<Practitioner>(
-    'Practitioner',
-    session.user.practitionerId,
-    {
-      ...practitioner,
-      name: [{ text: name.trim() }],
-      extension: exts,
-    },
-    session.user.projectId,
+  // Practitioner is read-only to users (practice policy); the route has checked the session.
+  await asService(() =>
+    fhirUpdate<Practitioner>(
+      'Practitioner',
+      session.user.practitionerId,
+      {
+        ...practitioner,
+        name: [{ text: name.trim() }],
+        extension: exts,
+      },
+      session.user.projectId,
+    )
   );
 
   return NextResponse.json({ ok: true });

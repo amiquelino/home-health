@@ -8,19 +8,25 @@ export const authConfig: NextAuthConfig = {
   callbacks: {
     jwt({ token, user }) {
       if (user) {
-        const u = user as { practitionerId?: string; projectId?: string; role?: string; createdAt?: string; subscriptionStatus?: string; subscriptionPlan?: string };
+        const u = user as { practitionerId?: string; projectId?: string; membershipId?: string; practiceId?: string; role?: string; createdAt?: string; subscriptionStatus?: string; subscriptionPlan?: string };
         token.practitionerId = u.practitionerId ?? '';
         token.projectId = u.projectId ?? '';
+        token.membershipId = u.membershipId ?? '';
+        token.practiceId = u.practiceId ?? '';
         token.role = u.role ?? '';
         token.createdAt = u.createdAt ?? '';
         token.subscriptionStatus = u.subscriptionStatus ?? 'trial';
         token.subscriptionPlan = u.subscriptionPlan ?? 'starter';
       }
+      // Sessions from before practices had a Medplum membership: sign them out.
+      if (!token.membershipId || !token.practiceId) return null;
       return token;
     },
     session({ session, token }) {
       session.user.practitionerId = token.practitionerId as string;
       session.user.projectId = token.projectId as string;
+      session.user.membershipId = token.membershipId as string;
+      session.user.practiceId = token.practiceId as string;
       session.user.role = token.role as string;
       session.user.createdAt = token.createdAt as string ?? '';
       session.user.subscriptionStatus = token.subscriptionStatus as string ?? 'trial';

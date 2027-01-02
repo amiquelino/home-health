@@ -38,13 +38,11 @@ user has not asked to change it), **proposed** (agent recommendation, waiting fo
 
 ### Choose the Patient and project model
 
-- **Proposed: B — separate Patient per practice, one project.** It is what the data already is: a
-  patient registered in two practices is two Patient resources. No migration of identities, and it
-  works on Medplum's hosted service as well as self-hosted.
-- **Open: B or C (project per practice).** C gives the strongest isolation (separate admin,
-  separate ClientApplications) but needs self-hosting with project creation per signup, one
-  service client per project, and moving every practice's data into its own project.
-  Blocks: the migration plan and the AccessPolicy work in [access-control.md](./access-control.md).
+- **Confirmed (user, 2026-12-30): B — separate Patient per practice, one project.** It is what
+  the data already is: a patient registered in two practices is two Patient resources. No
+  migration of identities, and it works on Medplum's hosted service as well as self-hosted.
+  C (project per practice) was rejected: it needs self-hosting with project creation per signup
+  and one service client per project, for isolation B also gives once the AccessPolicy is in place.
 
 ### Choose clinical sharing separately
 
@@ -64,10 +62,10 @@ user has not asked to change it), **proposed** (agent recommendation, waiting fo
 ### How the data model affects sign-in
 
 With B and one project, each user needs a Medplum identity (User + ProjectMembership with a
-parameterized AccessPolicy) for Medplum to enforce the boundary. See the open item on sign-in in
+parameterized AccessPolicy) for Medplum to enforce the boundary. See the sign-in decision in
 [access-control.md](./access-control.md).
 
-## Before you implement — migration plan (proposed, after the open items above)
+## Before you implement — migration plan (done in #74)
 
 1. Create one `Organization` per owner; record it on the owner and team members.
 2. `$set-accounts` on each practice's Patients (with `propagate: true`) and Practitioners. Check
@@ -77,5 +75,7 @@ parameterized AccessPolicy) for Medplum to enforce the boundary. See the open it
 4. Create users and memberships with the practice policy, then switch BFF reads to
    `X-Medplum-On-Behalf-Of` (see access-control.md). Keep the service client only for flows
    without a signed-in user: public confirm page, inbound webhooks, signup, team invite.
-5. Run the two-practice isolation check (PR #67) against the policy, then remove the app-layer
-   filters that the policy makes redundant.
+5. Run the two-practice isolation check against the policy (`npm run check:tenancy`, which also
+   reads as practice B straight from Medplum, without the app's checks). **Proposed: keep the
+   app-layer filters** in `lib/team-scope.ts`: they carry the within-practice scope the policy
+   can't express, and they are a second line if a route forgets something.

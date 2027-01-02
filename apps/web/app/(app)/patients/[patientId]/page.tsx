@@ -1,21 +1,18 @@
 import { notFound } from 'next/navigation';
-import { auth } from '@/auth';
 import { fhirGet } from '@/lib/medplum-client';
+import { canAccessPatient } from '@/lib/team-scope';
+import { asSignedInUser } from '@/lib/with-auth';
 import { fromFHIRPatient } from '@hh/fhir';
 import type { Patient } from '@medplum/fhirtypes';
 import { PatientDetailClient } from './PatientDetailClient';
 
 export default async function PatientPage({ params }: { params: Promise<{ patientId: string }> }) {
   const { patientId } = await params;
-  const session = await auth();
+  const fhir = await asSignedInUser(async (session) => {
+    const found = await fhirGet<Patient>('Patient', patientId, session.user.projectId).catch(() => undefined);
+    return found && (await canAccessPatient(session, found)) ? found : undefined;
+  });
+  if (!fhir) notFound();
 
-  let patient;
-  try {
-    const fhir = await fhirGet<Patient>('Patient', patientId, session?.user.projectId);
-    patient = fromFHIRPatient(fhir);
-  } catch {
-    notFound();
-  }
-
-  return <PatientDetailClient patient={patient} />;
+  return <PatientDetailClient patient={fromFHIRPatient(fhir)} />;
 }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
 import { fhirSearch, fhirCreate, fhirGet } from '@/lib/medplum-client';
+import { inPractice } from '@/lib/practice';
 import { canAccessPatient, isAppointmentVisible, requestedPractitionerIds, visiblePractitionerIds } from '@/lib/team-scope';
 import { toFHIRAppointment, fromFHIRAppointment, getExtension } from '@hh/fhir';
 import type { Appointment, Patient, Practitioner } from '@medplum/fhirtypes';
@@ -106,6 +107,6 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     paymentStatus: finalPrice !== undefined ? 'pending' : undefined,
   });
 
-  const created = await fhirCreate<Appointment>('Appointment', fhir, session.user.projectId);
+  const created = await fhirCreate<Appointment>('Appointment', inPractice(fhir, session.user.practiceId), session.user.projectId);
   return NextResponse.json(fromFHIRAppointment(created), { status: 201 });
 });

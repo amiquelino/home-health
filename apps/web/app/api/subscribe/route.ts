@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withAuth } from '@/lib/with-auth';
-import { fhirGet, fhirUpdate } from '@/lib/medplum-client';
+import { asService, fhirGet, fhirUpdate } from '@/lib/medplum-client';
 import { getExtension, setExtension } from '@hh/fhir';
 import { PLANS, getPlatformProvider } from '@hh/billing';
 import type { SubscriptionPlan } from '@hh/core';
@@ -45,11 +45,14 @@ export const POST = withAuth(async (req: NextRequest, session) => {
     setExtension(exts, 'ASAAS_SUBSCRIPTION_ID', result.subscriptionId);
     setExtension(exts, 'SUBSCRIPTION_PLAN', plan);
 
-    await fhirUpdate<Practitioner>(
-      'Practitioner',
-      session.user.practitionerId,
-      { ...practitioner, extension: exts },
-      session.user.projectId,
+    // Practitioner is read-only to users (practice policy); the route has checked the session.
+    await asService(() =>
+      fhirUpdate<Practitioner>(
+        'Practitioner',
+        session.user.practitionerId,
+        { ...practitioner, extension: exts },
+        session.user.projectId,
+      )
     );
   }
 

@@ -25,6 +25,10 @@ export interface AnamnesisNote {
   objective: string;
 }
 
+// An empty field is left out: Medplum drops an empty valueString, and the url-only extension that
+// remains fails validation on every later write of the resource.
+const hasValue = (e: { valueString?: string }): boolean => !!e.valueString;
+
 export function toFHIRClinicalImpression(note: SOAPNote): ClinicalImpression {
   return {
     resourceType: 'ClinicalImpression',
@@ -41,7 +45,7 @@ export function toFHIRClinicalImpression(note: SOAPNote): ClinicalImpression {
       { url: HH_EXT.SOAP_O, valueString: note.objective },
       { url: HH_EXT.SOAP_A, valueString: note.assessment },
       { url: HH_EXT.SOAP_P, valueString: note.plan },
-    ],
+    ].filter(hasValue),
   };
 }
 
@@ -74,7 +78,7 @@ export function toFHIRAnamnesis(note: AnamnesisNote): ClinicalImpression {
       { url: HH_EXT.ANAMNESIS_HDA, valueString: note.presentIllness },
       { url: HH_EXT.ANAMNESIS_HPP, valueString: note.pastHistory },
       { url: HH_EXT.ANAMNESIS_OBJ, valueString: note.objective },
-    ],
+    ].filter(hasValue),
   };
 }
 
